@@ -66,6 +66,15 @@ describe("classifyPrTarget", () => {
       classifyPrTarget("https://gitcode.com/org/repo/pulls/70", []),
     ).toEqual({ kind: "pr", forge: "gitcode" });
     expect(
+      classifyPrTarget(
+        "https://gitcode.com/Ascend/msinsight/merge_requests/1602",
+        [],
+      ),
+    ).toEqual({ kind: "pr", forge: "gitcode" });
+    expect(
+      classifyPrTarget("https://github.com/org/repo/merge_requests/1602", []),
+    ).toEqual({ kind: "legacy" });
+    expect(
       classifyPrTarget("https://gitcode.com/org/repo/pull/70", []),
     ).toEqual({ kind: "pr", forge: "gitcode" });
   });

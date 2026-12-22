@@ -2,6 +2,7 @@ import type { ToolContext } from "@opencode-ai/plugin";
 
 export type CrossReviewConfirmationPlan = {
   target: string;
+  repository?: string | undefined;
   reviewers: ReadonlyArray<{ model: string; focus?: string }>;
   judgeModel: string | undefined;
   maxConcurrency: number;
@@ -14,6 +15,7 @@ export const START_CROSS_REVIEW = "Start cross-review";
 export function confirmationPlanKey(plan: CrossReviewConfirmationPlan): string {
   return JSON.stringify({
     target: plan.target,
+    repository: plan.repository,
     reviewers: plan.reviewers.map(({ model, focus }) => ({ model, focus })),
     judgeModel: plan.judgeModel,
     maxConcurrency: plan.maxConcurrency,
@@ -31,7 +33,7 @@ export function startConfirmation(
     questions: [
       {
         header: "Start cross-review",
-        question: `是否启动交叉审查 / Start cross-review?\nTarget: ${plan.target}\nReviewers (${plan.reviewers.length}): ${plan.reviewers.map(({ model, focus }) => `${model}${focus === undefined ? "" : ` [${focus}]`}`).join(", ")}\nJudge: ${plan.judgeModel ?? "parent-session"}\nConcurrency: ${plan.maxConcurrency}; reviewer timeout: ${plan.reviewerTimeoutMs}ms\nFocus: ${plan.focus ?? "default"}\nAdditional model calls increase token usage and cost.\nConfirmation: ${id}`,
+        question: `是否启动交叉审查 / Start cross-review?\nTarget: ${plan.target}\n${plan.repository ? `${plan.repository}\n` : ""}Reviewers (${plan.reviewers.length}): ${plan.reviewers.map(({ model, focus }) => `${model}${focus === undefined ? "" : ` [${focus}]`}`).join(", ")}\nJudge: ${plan.judgeModel ?? "parent-session"}\nConcurrency: ${plan.maxConcurrency}; reviewer timeout: ${plan.reviewerTimeoutMs}ms\nFocus: ${plan.focus ?? "default"}\nAdditional model calls increase token usage and cost.\nConfirmation: ${id}`,
         options: [
           {
             label: START_CROSS_REVIEW,

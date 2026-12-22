@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { createRecovery } from "./recovery.js";
+import { ReviewEvents } from "../cross-review/events.js";
 import { tool } from "@opencode-ai/plugin";
 import type { Event, Part, UserMessage } from "@opencode-ai/sdk";
 import type { ZodRawShape } from "zod";
@@ -130,9 +132,18 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
     commands.delete(id);
     return command;
   });
+  const synthetic = ctx.session.synthetic?.bind(ctx.session);
+  const reviews =
+    synthetic &&
+    new ReviewEvents((sessionID, text) =>
+      synthetic({ sessionID, text, delivery: "queue" }),
+    );
   // The adapter implements the methods the tools call. Their declared return
   // values still name the full V1 SDK Session, which this client does not build.
+  const recovery = createRecovery(ctx, activity);
   const tools = createOpenCodeasierTools(client as unknown as RuntimeClient, {
+    recovery,
+    ...(reviews && { events: reviews }),
     store,
     assertInvocation: guard.assertInvocation,
     prepareConfirmation: guard.prepareConfirmation,
@@ -165,12 +176,25 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
     }
   });
 
-  await ctx.session.hook("context", (event) => {
+  await ctx.session.hook("context", async (event) => {
     filterReviewTools(
       event.agent,
       restricted.get(event.sessionID),
       event.tools,
     );
+    const last = event.messages?.at(-1);
+    const system = event.system;
+    // Metadata only routes a plugin-generated notice; never copy child text.
+    if (
+      last?.role === "user" &&
+      last.metadata?.source === "subagent" &&
+      typeof last.metadata.childID === "string" &&
+      Array.isArray(system)
+    ) {
+      await reviews?.attach(event.sessionID, last.metadata.childID, (text) => {
+        system.push({ type: "text", text });
+      });
+    }
   });
 
   await ctx.agent.transform((editor) => {
@@ -266,7 +290,35 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
 
   const controller = new AbortController();
   const events = listen(ctx, controller.signal, async (event) => {
+    // Do not turn a service shutdown into a durable reviewer failure or
+    // dispatch the next queued reviewer while the host is tearing down.
+    if (
+      event.type === "session.execution.interrupted" &&
+      event.data?.reason === "shutdown"
+    ) {
+      reviews?.close();
+      return;
+    }
     applySessionActivity(activity, event);
+    const child = event.data?.sessionID;
+    if (
+      typeof child === "string" &&
+      (event.type.startsWith("session.execution.") ||
+        event.type === "session.retry.scheduled" ||
+        event.type === "session.status" ||
+        event.type === "session.idle" ||
+        event.type === "session.deleted")
+    )
+      reviews?.changed(
+        child,
+        event.type === "session.deleted"
+          ? "deleted"
+          : event.type === "session.execution.succeeded" ||
+              event.type === "session.execution.failed" ||
+              event.type === "session.execution.interrupted"
+            ? "terminal"
+            : "activity",
+      );
     if (event.type === "session.deleted") {
       const id = event.data?.sessionID;
       if (typeof id !== "string") return;
@@ -279,9 +331,22 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
       });
       return;
     }
-  });
+  })
+    .catch((error: unknown) => {
+      console.warn("OpenCode V2 event monitoring unavailable", error);
+    })
+    .finally(() => {
+      // A stale busy entry would prevent fallback polling from reading results.
+      activity.clear();
+      reviews?.close(!controller.signal.aborted);
+    });
 
+  if (reviews)
+    void recovery
+      .discover(store, controller.signal)
+      .catch(() => console.warn("Cross-review recovery scan unavailable"));
   return async () => {
+    reviews?.close();
     controller.abort();
     await events;
   };

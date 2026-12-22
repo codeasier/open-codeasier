@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import {
   basename,
   delimiter,
@@ -15,7 +15,12 @@ import type { PrSnapshotMeta } from "./pr-snapshot.js";
 import { validatePrSnapshot } from "./pr-snapshot.js";
 import type { PrForge } from "./pr-target.js";
 import { findGitRoot } from "./config.js";
-import { writeEvidencePack, type EvidencePack } from "./evidence.js";
+import {
+  readEvidencePack,
+  evidenceDigest,
+  writeEvidencePack,
+  type EvidencePack,
+} from "./evidence.js";
 import type { CrossReviewRun } from "./run-store.js";
 import { clearSnapshotDirectory } from "./snapshot-directory.js";
 
@@ -169,6 +174,68 @@ export async function resolveAdapterRuntime(
 export function snapshotPaths(stateRoot: string, runID: string) {
   const worktree = join(stateRoot, ".worktrees", runID, "worktree");
   return { worktree, snapshotDir: join(worktree, ".cross-review") };
+}
+
+export async function verifyRecoverySnapshot(
+  run: CrossReviewRun,
+  stateRoot: string,
+) {
+  const snapshot = run.snapshot;
+  if (!snapshot) {
+    if (run.adapterGatherer)
+      throw new Error("Original PR snapshot unavailable");
+    return;
+  }
+  const expected = snapshotPaths(resolve(stateRoot), run.runID);
+  const canonical = snapshotPaths(await realpath(stateRoot), run.runID);
+  if (
+    !snapshot.headSha ||
+    snapshot.worktree !== expected.worktree ||
+    snapshot.snapshotDir !== expected.snapshotDir ||
+    (await realpath(snapshot.worktree)) !== canonical.worktree ||
+    (await realpath(snapshot.snapshotDir)) !== canonical.snapshotDir
+  )
+    throw new Error("Original snapshot unavailable or moved");
+  if (
+    snapshot.evidenceDigest &&
+    (await evidenceDigest(snapshot.worktree)) !== snapshot.evidenceDigest
+  )
+    throw new Error("Original snapshot evidence changed");
+  const changed = await execFileAsync(
+    "git",
+    [
+      "-C",
+      snapshot.worktree,
+      "status",
+      "--porcelain",
+      "--untracked-files=all",
+      "--",
+      ".",
+      ":(exclude).cross-review",
+    ],
+    { timeout: 10000 },
+  );
+  if (changed.stdout.trim())
+    throw new Error("Original snapshot worktree changed");
+  if (snapshot.source === "parent-pack") {
+    const head = await execFileAsync(
+      "git",
+      ["-C", snapshot.worktree, "rev-parse", "HEAD"],
+      { timeout: 10000 },
+    );
+    if (head.stdout.trim() !== snapshot.headSha)
+      throw new Error("Original snapshot HEAD changed");
+    await readEvidencePack(snapshot.worktree, ".cross-review");
+  } else {
+    const checked = await validatePrSnapshot(snapshot.worktree);
+    if (!checked.ok) throw new Error(checked.error);
+    if (
+      checked.meta.headSha !== snapshot.headSha ||
+      checked.meta.mergeBaseSha !== snapshot.mergeBaseSha ||
+      checked.meta.url !== snapshot.url
+    )
+      throw new Error("Original PR snapshot changed");
+  }
 }
 
 function adapterScriptPath(forge: PrForge) {

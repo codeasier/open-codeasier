@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import { findGitRoot } from "./config.js";
 
@@ -241,10 +243,22 @@ function forgeFromTargetUrl(target: string): PrForge | "other" | undefined {
   }
 }
 
+export function gitcodeMergeRequest(target: string): string | undefined {
+  if (forgeFromTargetUrl(target) !== "gitcode") return;
+  const url = new URL(target);
+  const match = /^\/([^/]+\/[^/]+)\/merge_requests\/([1-9]\d*)\/?$/.exec(
+    url.pathname,
+  );
+  if (match) return `${url.origin}/${match[1]}/pull/${match[2]}`;
+}
+
 function urlPathIsPullRequest(target: string): boolean {
   try {
     const path = new URL(target).pathname;
-    return /\/pull(s)?(\/|$|\?)/i.test(path);
+    return (
+      /\/pull(s)?(\/|$|\?)/i.test(path) ||
+      gitcodeMergeRequest(target) !== undefined
+    );
   } catch {
     return false;
   }
@@ -309,21 +323,150 @@ export function classifyPrTarget(
   return { kind: "legacy" };
 }
 
-export async function remoteUrlsInRepository(
-  directory: string,
-): Promise<string[]> {
+async function remoteListing(directory: string): Promise<string> {
   const gitRoot = await findGitRoot(directory);
-  if (gitRoot === undefined) return [];
+  if (gitRoot === undefined) return "";
   try {
     const { stdout } = await execFileAsync(
       "git",
       ["-C", gitRoot, "remote", "-v"],
       { encoding: "utf8", timeout: 10_000 },
     );
-    return remoteUrlsFromVerboseOutput(stdout);
+    return stdout;
   } catch {
-    return [];
+    return "";
   }
+}
+
+export async function remoteUrlsInRepository(
+  directory: string,
+): Promise<string[]> {
+  return remoteUrlsFromVerboseOutput(await remoteListing(directory));
+}
+
+type RepositoryChoice = {
+  repository?: string;
+  checkout?: string;
+  candidates?: string[];
+};
+
+// The host supplies the allowlist. A model-supplied path must never cause a
+// filesystem lookup unless it has already matched a verified candidate.
+async function configuredCheckouts(key: string): Promise<string[] | undefined> {
+  const raw = process.env.OPEN_CODEASIER_PR_CHECKOUTS;
+  if (!raw) return;
+  let mapping: unknown;
+  try {
+    mapping = JSON.parse(raw);
+  } catch {
+    throw new Error("Invalid OPEN_CODEASIER_PR_CHECKOUTS JSON");
+  }
+  if (!mapping || typeof mapping !== "object" || Array.isArray(mapping))
+    throw new Error("Expected a repository map in OPEN_CODEASIER_PR_CHECKOUTS");
+  if (!Object.hasOwn(mapping, key)) return;
+  const paths: unknown = (mapping as Record<string, unknown>)[key];
+  if (!Array.isArray(paths) || !paths.length || paths.length > 16)
+    throw new Error(`Configure 1-16 checkout paths for ${key}`);
+  const matches = new Set<string>();
+  for (const path of paths) {
+    if (typeof path !== "string" || !isAbsolute(path) || /[\r\n\0]/.test(path))
+      throw new Error(`Expected absolute checkout paths for ${key}`);
+    const root = await realpath(path).catch(() => undefined);
+    if (!root || /[\r\n]/.test(root) || (await findGitRoot(root)) !== root)
+      continue;
+    if (fetchIdentities(await remoteListing(root)).includes(key))
+      matches.add(root);
+  }
+  return [...matches];
+}
+
+function fetchIdentities(listing: string): string[] {
+  const identities = new Set<string>();
+  for (const line of listing.split("\n")) {
+    const remote = parseRemoteVerboseLine(line);
+    if (remote?.kind !== "fetch") continue;
+    // The fetch ordering heuristic accepts longer paths; an external
+    // checkout must identify exactly one owner/repository pair.
+    const path = remote.url.replace(
+      /^(?:[a-z][a-z0-9+.-]*:\/\/[^/]+\/|[^:]+:)/i,
+      "",
+    );
+    const id = /^[a-z0-9_.-]+\/[a-z0-9_.-]+\/?$/i.test(path)
+      ? repoIdentityFromRemoteUrl(remote.url)
+      : undefined;
+    identities.add(
+      id &&
+        Object.hasOwn(FORGE_HOSTS, id.host) &&
+        /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(id.slug)
+        ? `${id.host}/${id.slug}`
+        : "unknown",
+    );
+  }
+  return [...identities];
+}
+
+export async function checkPrRepository(
+  target: string,
+  directory: string,
+  checkout?: string,
+): Promise<RepositoryChoice> {
+  if (classifyPrTarget(target, []).kind !== "pr") {
+    if (checkout) throw new Error("checkout requires a full PR URL");
+    return {};
+  }
+  const repo = repoIdentityFromPrUrl(target);
+  if (!repo) throw new Error("Cannot identify PR repository");
+  const key = `${repo.host}/${repo.slug}`;
+  const current = fetchIdentities(await remoteListing(directory));
+  const summary = `Fetch repositories: ${current.join(", ") || "unknown"}; PR repository: ${key}`;
+  if (current.includes(key)) {
+    if (checkout)
+      throw new Error(
+        "Current repository matches; preview again without checkout",
+      );
+    return { repository: `${summary} (match)` };
+  }
+  const candidates = await configuredCheckouts(key);
+  if (candidates || checkout) {
+    if (!candidates?.[0] || (checkout && !candidates.includes(checkout)))
+      throw new Error(
+        `No verified checkout for this selection. Configure OPEN_CODEASIER_PR_CHECKOUTS for ${key} and preview again.`,
+      );
+    if (!checkout && candidates.length > 1) return { candidates };
+    const selected = checkout || candidates[0];
+    return {
+      checkout: selected,
+      repository: `PR repository: ${key} (match)\nSnapshot checkout: ${selected}\nReview configuration: parent session`,
+    };
+  }
+  // Same-forge renamed forks, same-name mirrors and opaque remotes are ambiguous.
+  if (
+    current.length &&
+    current.every(
+      (id) =>
+        id !== "unknown" &&
+        id.split("/")[0] !== repo.host &&
+        id.split("/")[2] !== repo.slug.split("/")[1],
+    )
+  ) {
+    throw new Error(
+      `PR repository mismatch. ${summary}. Stop before confirmation. Configure OPEN_CODEASIER_PR_CHECKOUTS for ${key} or have the user issue a fresh /cross-review <target> command in the target checkout. Do not reuse approval or change remotes.`,
+    );
+  }
+  return {
+    repository: `${summary} (unverified; check fork or mirror before starting)`,
+  };
+}
+
+export async function snapshotRepository(
+  target: string,
+  directory: string,
+  choice: RepositoryChoice,
+) {
+  if (!choice.checkout) return (await findGitRoot(directory)) ?? directory;
+  // Permission prompts can remain open for hours. Verify again before adapter I/O.
+  await checkPrRepository(target, directory, choice.checkout);
+  return choice.checkout;
 }
 
 export async function classifyPrTargetInRepository(

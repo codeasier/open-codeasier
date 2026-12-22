@@ -9,6 +9,7 @@ import {
   type AsyncCrossReviewClient,
 } from "./cross-review/protocol.js";
 import type { CrossReviewRunStore } from "./cross-review/run-store.js";
+import type { ReviewEvents } from "./cross-review/events.js";
 import {
   createCrossReviewTool,
   type CrossReviewClient,
@@ -24,6 +25,8 @@ export function createOpenCodeasierTools(
   client: RuntimeClient,
   options: {
     store: CrossReviewRunStore;
+    events?: ReviewEvents;
+    recovery?: import("./opencode-v2/recovery.js").Recovery;
     assertInvocation: CrossReviewInvocationCheck;
     prepareConfirmation: CrossReviewPrepareConfirmation;
     confirmStart: CrossReviewConfirmStart;

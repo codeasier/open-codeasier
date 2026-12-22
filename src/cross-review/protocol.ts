@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { confirmationPlanKey } from "./confirmation.js";
+import type { ReviewEvents } from "./events.js";
 import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tool } from "@opencode-ai/plugin";
-import { readEvidencePack, writeEvidencePack } from "./evidence.js";
+import {
+  evidenceDigest,
+  readEvidencePack,
+  writeEvidencePack,
+} from "./evidence.js";
 import { assertPrimarySession } from "../primary-session.js";
 import { crossReviewAuthorization } from "./authorization.js";
 import type { CrossReviewInvocationCheck } from "./invocation.js";
@@ -38,7 +44,6 @@ import {
   type ReviewerTarget,
 } from "./tool.js";
 import {
-  findGitRoot,
   DEFAULT_REVIEWER_TIMEOUT_MS,
   loadCrossReviewConfig,
   normalizeHostDefaultOverrides,
@@ -46,6 +51,8 @@ import {
   type LoadedCrossReviewConfig,
 } from "./config.js";
 import {
+  checkPrRepository,
+  snapshotRepository,
   classifyPrTargetInRepository,
   type PrTargetClassification,
 } from "./pr-target.js";
@@ -53,11 +60,13 @@ import {
   createDefaultPrAdapterRunner,
   createParentSnapshot,
   defaultRemoveSnapshot,
+  verifyRecoverySnapshot,
   type PrAdapterRunner,
 } from "./pr-gather.js";
 import {
   defaultCrossReviewStateDirectory,
   FileCrossReviewRunStore,
+  RUN_ID,
   RUN_SCHEMA_VERSION,
   type AdapterGathererRun,
   type CrossReviewRun,
@@ -168,6 +177,8 @@ type ProtocolContext = {
 };
 
 type ProtocolOptions = {
+  recovery?: import("../opencode-v2/recovery.js").Recovery;
+  events?: ReviewEvents;
   assertInvocation?: CrossReviewInvocationCheck;
   prepareConfirmation?: CrossReviewPrepareConfirmation;
   confirmStart?: CrossReviewConfirmStart;
@@ -558,7 +569,24 @@ function judgeTerminal(run: CrossReviewRun) {
   );
 }
 
+function interrupted(run: CrossReviewRun) {
+  return run.phase === "reviewing"
+    ? run.reviewers.filter((r) => r.interrupted && r.status === "cancelled")
+    : [];
+}
+
+function recoveryID(target: string) {
+  if (!/^recover(?:\s|$)/.test(target)) return;
+  const id = target.slice(8);
+  if (!RUN_ID.test(id))
+    throw new Error(
+      "Use /cross-review recover <runID> in the original parent session",
+    );
+  return id;
+}
+
 function isReadyToFinalize(run: CrossReviewRun) {
+  if (interrupted(run).length) return false;
   if (isTerminalPhase(run.phase)) return true;
   if (run.phase === "reviewing") return reviewersTerminal(run);
   if (run.phase === "judging") return judgeTerminal(run);
@@ -566,6 +594,7 @@ function isReadyToFinalize(run: CrossReviewRun) {
 }
 
 function runFinishedWaiting(run: CrossReviewRun) {
+  if (interrupted(run).length) return true;
   if (pendingTimeouts(run).length > 0) return true;
   if (isTerminalPhase(run.phase)) return true;
   return isReadyToFinalize(run);
@@ -649,6 +678,20 @@ function publicGatherer(
 }
 
 /** Adapter gatherer has no model and no session; `kind: "adapter"` (R4). */
+// Keep the reviewed PR identity available even after explicit-judge cleanup.
+function gitcodeFeedback(run: CrossReviewRun) {
+  if (run.snapshot?.forge !== "gitcode") return {};
+  return {
+    feedback: {
+      forge: "gitcode",
+      url: run.snapshot.url,
+      headSha: run.snapshot.headSha,
+      instruction:
+        "Only on explicit user request, post selected verified findings from the parent using the configured gitcodeCli (gitcode-cli) pr comment. Specify the reviewed base repository with -R and verify the current PR head first. Never fall back to gh.",
+    },
+  };
+}
+
 function publicAdapterGatherer(adapter: AdapterGathererRun | undefined) {
   if (adapter === undefined) return undefined;
   return {
@@ -703,6 +746,7 @@ function truncate(text: string, limit: number) {
 // starting or a deadline approaches, and settle into longer intervals once
 // every active session is confirmed running.
 function pollAfterMs(run: CrossReviewRun, timestamp: number) {
+  if (interrupted(run).length) return undefined;
   if (pendingTimeouts(run).length > 0) return undefined;
   if (
     run.phase === "completed" ||
@@ -746,19 +790,33 @@ function progress(
   includeOutputs: boolean,
   detail: boolean,
   timestamp: number,
+  background = false,
 ) {
   const counts: Record<string, number> = {};
   for (const reviewer of run.reviewers)
     counts[reviewer.status] = (counts[reviewer.status] ?? 0) + 1;
-  const pollAfter = pollAfterMs(run, timestamp);
+  const pollAfter = background ? undefined : pollAfterMs(run, timestamp);
   const compact = {
+    ...(interrupted(run).length && {
+      recoveryRequired: {
+        reviewers: interrupted(run).map((r) => r.reviewer),
+        command: `/cross-review recover ${run.runID}`,
+        instruction:
+          "Stop. Ask the user to issue the command in this parent to retry only interrupted reviewers, or explicitly keep partial results with cross_review_status recoveryAction=keep.",
+      },
+    }),
     runID: run.runID,
     phase: run.phase,
     quorum: run.quorum,
     counts,
     readyToFinalize: isReadyToFinalize(run),
     pollAfterMs: pollAfter,
-    summary: progressSummary(run, counts, pollAfter),
+    ...(background && { monitoring: "events" }),
+    summary:
+      progressSummary(run, counts, pollAfter) +
+      (background
+        ? "\nBackground monitoring active. End this turn and wait for the run notification; do not poll."
+        : ""),
     ...(run.snapshot === undefined ? {} : { snapshot: run.snapshot }),
     ...(pendingTimeouts(run).length === 0
       ? {}
@@ -845,6 +903,10 @@ function progressSummary(
   }
   if (pollAfterMs !== undefined)
     lines.push(`poll again after ${Math.round(pollAfterMs / 1000)}s`);
+  if (interrupted(run).length)
+    lines.push(
+      `Recovery decision required: /cross-review recover ${run.runID}`,
+    );
   if (pendingTimeouts(run).length > 0)
     lines.push(
       "timeout decision required: call cross_review_status with timeoutAction preserve or abort",
@@ -1262,6 +1324,39 @@ export function createCrossReviewProtocolTools(
     if (!ACTIVE_REVIEWER_STATUSES.has(reviewer.status)) return;
     const timestamp = now();
     const status = statuses[reviewer.sessionID];
+    if (
+      reviewer.verifyIdle &&
+      options.recovery &&
+      reviewer.status !== "timeout_pending" &&
+      (!status || status.type === "idle")
+    ) {
+      const state = await options.recovery.inspect(
+        run,
+        reviewer,
+        requestSignal(context.abort),
+      );
+      if (state === "interrupted") {
+        reviewer.status = "cancelled";
+        reviewer.interrupted = true;
+        reviewer.error =
+          "Execution interrupted before completion; awaiting recovery decision";
+        reviewer.completedAt = timestamp;
+        delete reviewer.verifyIdle;
+        delete reviewer.retry;
+        return;
+      }
+      if (state === "busy") {
+        if (timestamp >= (reviewer.deadlineAt ?? Infinity))
+          await timeoutReviewer(
+            run,
+            reviewer,
+            timestamp,
+            { type: "busy" },
+            timeoutAction,
+          );
+        return;
+      }
+    }
     const deadlineReached =
       reviewer.deadlineAt !== undefined && timestamp >= reviewer.deadlineAt;
     // A previously preserved session can still be aborted before its
@@ -1332,6 +1427,7 @@ export function createCrossReviewProtocolTools(
     );
     if (outcome !== undefined) {
       reviewer.status = outcome.status;
+      delete reviewer.verifyIdle;
       reviewer.completedAt = timestamp;
       reviewer.latestActivityAt = outcome.latestActivityAt;
       if (outcome.output !== undefined) reviewer.output = outcome.output;
@@ -1354,6 +1450,7 @@ export function createCrossReviewProtocolTools(
     if (latest !== undefined) reviewer.latestActivityAt = activityAt(latest);
     if (
       messages.length === 0 &&
+      !reviewer.verifyIdle &&
       reviewer.startedAt !== undefined &&
       timestamp - reviewer.startedAt >= STARTING_GRACE_MS
     ) {
@@ -1724,11 +1821,61 @@ export function createCrossReviewProtocolTools(
     );
   }
 
+  async function recoverBinding(run: CrossReviewRun, context: ProtocolContext) {
+    const recovery = options.recovery;
+    if (
+      !recovery ||
+      isTerminalPhase(run.phase) ||
+      run.recovery?.instance === recovery.identity.instance
+    )
+      return;
+    if (run.recovery && run.recovery.scope !== recovery.identity.scope)
+      throw new Error("Resume in the original OpenCode service profile");
+    const pid = run.recovery?.pid;
+    if (pid && pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+        throw new Error("Original review service is still running");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+    if (!isReadyToFinalize(run) || run.judge?.status === "queued")
+      await verifyRecoverySnapshot(run, stateRoot);
+    for (const entry of [...run.reviewers, run.judge, run.gatherer]) {
+      if (!entry || TERMINAL_REVIEWER_STATUSES.has(entry.status)) continue;
+      const child = responseData(
+        await client.session.get({
+          path: { id: entry.sessionID },
+          query: { directory: sessionDirectory(run) },
+          signal: requestSignal(context.abort),
+        }),
+        "Recovery child lookup",
+      );
+      if (
+        child.id !== entry.sessionID ||
+        child.parentID !== run.ownerSessionID ||
+        !child.directory ||
+        (await canonicalize(child.directory)) !==
+          (await canonicalize(sessionDirectory(run)))
+      )
+        throw new Error("Original child session binding changed");
+    }
+    for (const reviewer of run.reviewers)
+      if (
+        ACTIVE_REVIEWER_STATUSES.has(reviewer.status) &&
+        reviewer.status !== "timeout_pending"
+      )
+        reviewer.verifyIdle = true;
+    run.recovery = recovery.identity;
+  }
+
   async function reconcile(
     run: CrossReviewRun,
     save: SaveRun,
     context: ProtocolContext,
     timeoutAction?: TimeoutAction,
+    inspectOnly = false,
   ) {
     if (
       run.phase === "completed" ||
@@ -1738,6 +1885,7 @@ export function createCrossReviewProtocolTools(
     )
       return;
 
+    await recoverBinding(run, context);
     // Only query global session status when something can still be running.
     // A fully-terminal run only needs local finalization; requiring the status
     // API here would let one unavailable project directory block otherwise
@@ -1789,7 +1937,9 @@ export function createCrossReviewProtocolTools(
           ),
         ),
       );
-      await dispatchAvailable(run, save, context);
+      context.abort.throwIfAborted();
+      if (!inspectOnly && !interrupted(run).length)
+        await dispatchAvailable(run, save, context);
     }
     if (run.phase === "judging")
       await reconcileJudge(
@@ -1808,16 +1958,122 @@ export function createCrossReviewProtocolTools(
   ) {
     const directory = await canonicalize(context.directory);
     return store.withRun(runID, async (run, save) => {
+      if (run.runID !== runID) throw new Error("Mismatched run ID");
       assertAuthorized(run, context, directory);
       return action(run, save);
     });
   }
 
+  function monitor(run: CrossReviewRun, restored = false) {
+    const events = options.events;
+    if (!events?.available) return false;
+    const { runID, ownerSessionID, directory } = run;
+    if (!restored && runFinishedWaiting(run)) {
+      events.stop(runID);
+      return false;
+    }
+    const children = [run.gatherer, ...run.reviewers, run.judge].flatMap(
+      (entry) => (entry ? [entry.sessionID] : []),
+    );
+    return events.watch(runID, ownerSessionID, children, async (abort) => {
+      const context = { sessionID: ownerSessionID, directory, abort };
+      return withAuthorizedRun(runID, context, async (current, save) => {
+        abort.throwIfAborted();
+        if (!runFinishedWaiting(current))
+          await reconcile(current, save, context);
+        if (runFinishedWaiting(current)) return undefined;
+        const timestamp = now();
+        const entries =
+          current.phase === "reviewing"
+            ? current.reviewers
+            : [
+                current.phase === "gathering"
+                  ? current.gatherer
+                  : current.judge,
+              ];
+        let next = Infinity;
+        for (const entry of entries) {
+          if (!entry) continue;
+          if (entry.status === "queued" && current.phase !== "reviewing")
+            return 0;
+          if (!ACTIVE_REVIEWER_STATUSES.has(entry.status)) continue;
+          next = Math.min(next, entry.deadlineAt ?? Infinity);
+          // One recovery check for ambiguous dispatch, never a recurring tick.
+          if (entry.status === "starting" && entry.startedAt !== undefined) {
+            const grace = entry.startedAt + STARTING_GRACE_MS;
+            if (grace > timestamp) next = Math.min(next, grace);
+          }
+        }
+        if (!Number.isFinite(next))
+          throw new Error("Missing cross-review deadline");
+        return Math.max(0, next - timestamp);
+      });
+    });
+  }
+
+  options.recovery?.register(async (candidate, abort) => {
+    const context = {
+      sessionID: candidate.ownerSessionID,
+      directory: candidate.directory,
+      abort,
+    };
+    await withAuthorizedRun(candidate.runID, context, async (run, save) => {
+      if (
+        isTerminalPhase(run.phase) ||
+        run.recovery?.instance !== candidate.recovery?.instance
+      )
+        return;
+      await recoverBinding(run, context);
+      abort.throwIfAborted();
+      await save();
+      monitor(run, true);
+    });
+  });
+
+  async function retryPlan(run: CrossReviewRun, context: ProtocolContext) {
+    const entries = interrupted(run);
+    if (
+      !options.recovery ||
+      !entries.length ||
+      run.finalResult ||
+      pendingTimeouts(run).length
+    )
+      throw new Error(
+        "No interrupted reviewers available for recovery; check cross_review_status",
+      );
+    await verifyRecoverySnapshot(run, stateRoot);
+    for (const reviewer of entries) {
+      if (
+        (await options.recovery.inspect(
+          run,
+          reviewer,
+          requestSignal(context.abort),
+        )) !== "interrupted"
+      )
+        throw new Error("Reviewer no longer interrupted; recovery stopped");
+    }
+    return {
+      target: `recover ${run.runID}`,
+      repository: `Retry interrupted reviewers only for ${run.target}\nOriginal snapshot: ${run.snapshot?.worktree ?? run.directory} ${run.snapshot?.headSha ?? ""}\nAttempts: ${entries.map((r) => `${r.reviewer}:${r.sessionID}:${r.messageID}`).join(", ")}`,
+      reviewers: entries,
+      judgeModel: run.judgeModel,
+      maxConcurrency: run.maxConcurrency,
+      reviewerTimeoutMs: run.reviewerTimeoutMs,
+      focus: undefined,
+    };
+  }
+
   const configPreview = tool({
     description:
-      "Preview the target and resolved cross-review configuration without creating sessions; requires the user's explicit /cross-review <target> command in the current turn, from a primary session. Ask the returned confirmation.questions verbatim with the question tool and wait for explicit Start cross-review before starting. Never preview or solicit escalation from natural-language review intent or command mentions",
+      "Preview the target and resolved cross-review configuration without creating sessions; requires the user's explicit /cross-review <target> command in the current turn, from a primary session. If candidates are returned ask the user to select one and preview again with checkout. Ask the returned confirmation.questions verbatim with the question tool and wait for explicit Start cross-review before starting. Never preview or solicit escalation from natural-language review intent or command mentions",
     args: {
       target: tool.schema.string().min(1).max(4_000),
+      checkout: tool.schema
+        .string()
+        .optional()
+        .describe(
+          "Only a verified checkout returned by cross_review_config. Omit on first preview.",
+        ),
       reviewModels: tool.schema
         .array(tool.schema.string())
         .min(1)
@@ -1857,6 +2113,40 @@ export function createCrossReviewProtocolTools(
         requestSignal(context.abort),
       );
       await options.assertInvocation?.(context, "cross_review_config");
+      const id = recoveryID(args.target);
+      if (id)
+        return withAuthorizedRun(id, context, async (run, save) => {
+          if (
+            !options.recovery ||
+            !options.prepareConfirmation ||
+            run.phase !== "reviewing"
+          )
+            throw new Error("Recovery requires an unfinished V2 reviewer run");
+          await reconcile(run, save, context, undefined, true);
+          if (!interrupted(run).length || pendingTimeouts(run).length)
+            return result("Cross-review recovery status", {
+              ...progress(run, false, true, now()),
+              next: "No retry preview. Call cross_review_status once to continue the original run.",
+            });
+          const plan = await retryPlan(run, context);
+          return result("Confirm interrupted reviewer recovery", {
+            target: plan.target,
+            runID: id,
+            confirmation: await options.prepareConfirmation(context, plan),
+          });
+        });
+      const { repository, checkout, candidates } = await checkPrRepository(
+        args.target,
+        context.directory,
+        args.checkout,
+      );
+      if (candidates)
+        return result("Select snapshot checkout", {
+          target: args.target,
+          candidates,
+          actionRequired:
+            "Ask the user to select a snapshot checkout with the question tool. Repeat cross_review_config with checkout set to the chosen path. This is not approval to start.",
+        });
       // Same fast-fail bounds as `start`, even when the host skips
       // tool-schema validation. Host type-defaults are stripped first.
       const overrides = prepareCrossReviewOverrides(args);
@@ -1872,6 +2162,7 @@ export function createCrossReviewProtocolTools(
       const sharedFocus = overrides.focus ?? loaded.config.focus;
       const confirmation = await options.prepareConfirmation?.(context, {
         target: args.target,
+        repository,
         reviewers: plan.reviewers,
         judgeModel: plan.judgeModel,
         maxConcurrency: plan.maxConcurrency,
@@ -1880,6 +2171,8 @@ export function createCrossReviewProtocolTools(
       });
       return result("Cross-review config preview", {
         target: args.target,
+        repository,
+        checkout,
         ...(confirmation === undefined ? {} : { confirmation }),
         config: {
           sources: loaded.sources,
@@ -1909,6 +2202,12 @@ export function createCrossReviewProtocolTools(
       "Start isolated cross-review sessions asynchronously and return a run ID; requires the user's explicit /cross-review <target> command and a fresh affirmative answer to the preview's exact confirmation.questions in the question tool. Configuration or permission approval alone is insufficient. Primary sessions only; never trigger from natural-language review intent or command mentions. For a non-PR target without judgeModel, parent-gathered context or evidenceDir is required; omit optional overrides instead of passing an empty array or 0",
     args: {
       target: tool.schema.string().min(1).max(4_000),
+      checkout: tool.schema
+        .string()
+        .optional()
+        .describe(
+          "Use the checkout returned by the confirmed cross_review_config preview.",
+        ),
       context: tool.schema.string().min(1).max(1_000_000).optional(),
       evidenceDir: tool.schema
         .string()
@@ -1957,6 +2256,67 @@ export function createCrossReviewProtocolTools(
         requestSignal(context.abort),
       );
       await options.assertInvocation?.(context, "cross_review_start");
+      const id = recoveryID(args.target);
+      if (id) {
+        if (
+          !options.recovery ||
+          !options.confirmStart ||
+          !options.assertInvocation
+        )
+          throw new Error("Recovery requires explicit V2 confirmation");
+        const plan = await withAuthorizedRun(id, context, (run) =>
+          retryPlan(run, context),
+        );
+        const check = await options.confirmStart(context, plan);
+        await authorize(plan);
+        return withAuthorizedRun(id, context, async (run, save) => {
+          await recoverBinding(run, context);
+          const current = await retryPlan(run, context);
+          if (confirmationPlanKey(current) !== confirmationPlanKey(plan))
+            throw new Error("Recovery plan changed");
+          await options.assertInvocation?.(context, "cross_review_start");
+          check();
+          const replacements = new Map<number, ReviewerRun>();
+          for (const r of current.reviewers) {
+            const child = responseData(
+              await client.session.create({
+                body: {
+                  parentID: run.ownerSessionID,
+                  title: `Cross-review ${id.slice(0, 8)} reviewer ${r.reviewer} recovery`,
+                },
+                query: { directory: sessionDirectory(run) },
+                signal: requestSignal(context.abort),
+              }),
+              "Recovery session creation",
+            );
+            if (run.snapshot)
+              await assertSessionDirectory(run.snapshot, child.id);
+            replacements.set(r.reviewer, {
+              reviewer: r.reviewer,
+              model: r.model,
+              ...(r.focus !== undefined && { focus: r.focus }),
+              sessionID: child.id,
+              messageID: createMessageID(),
+              status: "queued",
+              previousAttempts: [
+                ...(r.previousAttempts ?? []),
+                { sessionID: r.sessionID, messageID: r.messageID },
+              ],
+            });
+          }
+          context.abort.throwIfAborted();
+          check();
+          run.reviewers = run.reviewers.map(
+            (r) => replacements.get(r.reviewer) ?? r,
+          );
+          await save();
+          await reconcile(run, save, context);
+          return result(
+            "Cross-review resumed",
+            progress(run, false, true, now(), monitor(run)),
+          );
+        });
+      }
       // The host may not enforce the declared tool schema, so type-default
       // empty overrides are stripped and remaining values are revalidated
       // against the loader's bounds.
@@ -1993,8 +2353,18 @@ export function createCrossReviewProtocolTools(
         hasEvidencePack: args.evidenceDir !== undefined,
         target: args.target,
       });
+      const choice = await checkPrRepository(
+        args.target,
+        context.directory,
+        args.checkout,
+      );
+      if (choice.candidates)
+        throw new Error(
+          "Select a checkout using cross_review_config before starting",
+        );
       const assertConfirmationCurrent = await options.confirmStart?.(context, {
         target: args.target,
+        repository: choice.repository,
         reviewers,
         judgeModel,
         maxConcurrency,
@@ -2016,8 +2386,11 @@ export function createCrossReviewProtocolTools(
       try {
         let adapterGatherer: AdapterGathererRun | undefined;
         if (classification.kind === "pr") {
-          const repo =
-            (await findGitRoot(context.directory)) ?? context.directory;
+          const repo = await snapshotRepository(
+            args.target,
+            context.directory,
+            choice,
+          );
           const gatherStartedAt = now();
           const gather = await runPrAdapter({
             forge: classification.forge,
@@ -2131,6 +2504,8 @@ export function createCrossReviewProtocolTools(
           });
         }
 
+        if (options.recovery && prSnapshot)
+          prSnapshot.evidenceDigest = await evidenceDigest(prSnapshot.worktree);
         const sessionRoot =
           prSnapshot === undefined ? context.directory : prSnapshot.worktree;
         for (const [index] of reviewers.entries()) {
@@ -2185,6 +2560,7 @@ export function createCrossReviewProtocolTools(
           providedContext === undefined &&
           prSnapshot === undefined;
         const run: CrossReviewRun = {
+          ...(options.recovery && { recovery: options.recovery.identity }),
           schemaVersion: RUN_SCHEMA_VERSION,
           runID,
           directory,
@@ -2314,7 +2690,7 @@ export function createCrossReviewProtocolTools(
           }
           return result(
             `Cross-review started: ${args.target}`,
-            progress(stored, false, true, now()),
+            progress(stored, false, true, now(), monitor(stored)),
           );
         });
       } catch (error) {
@@ -2336,7 +2712,7 @@ export function createCrossReviewProtocolTools(
 
   const status = tool({
     description:
-      "Poll and advance one asynchronous cross-review run, or resolve its pending timeout with an explicit preserve/abort action; invoke only for an authorized cross-review run from primary sessions. Do not pass timeoutAction on ordinary polls; the default result is compact",
+      "Check and advance one authorized cross-review run from its primary session. When monitoring is events, wait for a run notification instead of polling. Do not pass timeoutAction on ordinary polls; the default result is compact",
     args: {
       runID: tool.schema.string().uuid(),
       detail: tool.schema
@@ -2348,13 +2724,22 @@ export function createCrossReviewProtocolTools(
         .optional()
         .describe(OMIT_COMPACT_DESCRIPTION),
       waitMs: tool.schema.number().int().min(0).max(MAX_WAIT_MS).optional(),
+      recoveryAction: tool.schema
+        .enum(["keep"])
+        .optional()
+        .describe(
+          "Only after recoveryRequired and explicit user choice to keep partial results without retrying interrupted reviewers",
+        ),
       timeoutAction: tool.schema
         .enum(["preserve", "abort"])
         .optional()
         .describe(TIMEOUT_ACTION_DESCRIPTION),
     },
     async execute(args, context) {
-      const waitBudgetMs = args.waitMs ?? configuredDefaultWaitMs;
+      const waitBudgetMs = options.events?.available
+        ? 0
+        : (args.waitMs ?? configuredDefaultWaitMs);
+      let background = false;
       let initialSnapshot: string | undefined;
       let finishedWaiting = false;
 
@@ -2363,6 +2748,15 @@ export function createCrossReviewProtocolTools(
       let timeoutActionWarning: string | undefined;
 
       await withAuthorizedRun(args.runID, context, async (run, save) => {
+        if (args.recoveryAction === "keep") {
+          const entries = interrupted(run);
+          if (!entries.length) throw new Error("No pending recovery decision");
+          for (const reviewer of entries) {
+            delete reviewer.interrupted;
+            reviewer.error =
+              "Interrupted; partial results retained without retry";
+          }
+        }
         const resolved = resolveStatusTimeoutAction(
           run,
           args.timeoutAction,
@@ -2374,6 +2768,7 @@ export function createCrossReviewProtocolTools(
         latestRun = run;
         initialSnapshot = runSnapshot(run);
         finishedWaiting = runFinishedWaiting(run);
+        background = monitor(run);
       });
 
       if (waitBudgetMs > 0 && !finishedWaiting) {
@@ -2411,6 +2806,7 @@ export function createCrossReviewProtocolTools(
         args.includeOutputs ?? false,
         args.detail ?? false,
         now(),
+        background,
       );
       const payloadWarning =
         "warning" in payload && typeof payload.warning === "string"
@@ -2522,6 +2918,7 @@ export function createCrossReviewProtocolTools(
             await save();
           }
           run.phase = "cancelled";
+          options.events?.stop(run.runID);
           await save();
           const cleanupWarning = await cleanupSnapshot(run);
           return result(
@@ -2535,7 +2932,7 @@ export function createCrossReviewProtocolTools(
 
   const finalize = tool({
     description:
-      "Finalize an asynchronous cross-review run or start its explicit judge once reviewers or the explicit judge are terminal; rejects while work is still active — poll cross_review_status until readyToFinalize=true, or resolve a pending timeout with timeoutAction first",
+      "Finalize an asynchronous cross-review run or start its explicit judge once reviewers or the explicit judge are terminal; rejects while work is still active. Wait for readyToFinalize=true from cross_review_status, or resolve a pending timeout with timeoutAction first",
     args: { runID: tool.schema.string().uuid() },
     async execute(args, context) {
       return withExpiredRunReclaim(() =>
@@ -2546,6 +2943,11 @@ export function createCrossReviewProtocolTools(
               run.finalResult,
             );
           await reconcile(run, save, context);
+          if (isReadyToFinalize(run)) options.events?.stop(run.runID);
+          if (interrupted(run).length)
+            throw new Error(
+              "Cannot finalize: interrupted reviewers await a recovery decision; check cross_review_status",
+            );
           if (run.phase === "cancelled")
             return result(
               `Cross-review cancelled: ${run.target}`,
@@ -2627,6 +3029,7 @@ export function createCrossReviewProtocolTools(
           if (run.phase === "reviewing" && run.judgeModel === undefined) {
             run.phase = "completed";
             run.finalResult = {
+              ...gitcodeFeedback(run),
               ...(run.snapshot === undefined ? {} : { snapshot: run.snapshot }),
               ...(run.warning === undefined ? {} : { warning: run.warning }),
               runID: run.runID,
@@ -2667,7 +3070,7 @@ export function createCrossReviewProtocolTools(
             await reconcileJudge(run, {}, save, context);
             return result(
               `Cross-review judge started: ${run.target}`,
-              progress(run, false, true, now()),
+              progress(run, false, true, now(), monitor(run)),
             );
           }
 
@@ -2676,6 +3079,7 @@ export function createCrossReviewProtocolTools(
             if (judge?.status === "succeeded") {
               run.phase = "completed";
               run.finalResult = {
+                ...gitcodeFeedback(run),
                 ...(run.warning === undefined ? {} : { warning: run.warning }),
                 runID: run.runID,
                 phase: run.phase,

@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
+import { gitcodeMergeRequest } from "../pr-target.js";
 import {
   defaultRunCommand,
   materializePrSnapshot,
@@ -39,7 +40,13 @@ export async function runGitcodePrSnapshot(
   try {
     const view = await runCommand(
       gitcodeCli,
-      ["pr", "view", prViewTarget(target), "--json", PR_VIEW_JSON_FIELDS],
+      [
+        "pr",
+        "view",
+        gitcodeMergeRequest(target) ?? prViewTarget(target),
+        "--json",
+        PR_VIEW_JSON_FIELDS,
+      ],
       { cwd: repo },
     );
     rawView = view.stdout;

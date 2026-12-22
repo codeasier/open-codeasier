@@ -3,6 +3,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -13,6 +14,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
+import { ReviewEvents } from "../src/cross-review/events.js";
+import { createRecovery } from "../src/opencode-v2/recovery.js";
+import { childReviewPermissions } from "../src/opencode-v2/policy.js";
+import { startConfirmation } from "../src/cross-review/confirmation.js";
 import { pendingPermission } from "./helpers/permission.js";
 import { classifyPrTargetInRepository } from "../src/cross-review/pr-target.js";
 import {
@@ -260,6 +265,523 @@ function protocol(
 function output(result: unknown) {
   return JSON.parse((result as { output: string }).output);
 }
+
+describe("persistent V2 recovery", () => {
+  it.each([
+    "retry",
+    "keep",
+    "changed evidence",
+    "changed permissions",
+    "wrong profile",
+    "wrong prompt",
+  ])(
+    "reopens a real manifest and protects the pinned worktree: %s",
+    async (scenario) => {
+      const root = await realpath(await mkdtemp(join(tmpdir(), "recover-")));
+      const repo = join(root, "repo");
+      const stateRoot = join(root, "state");
+      const git = (...args: string[]) =>
+        promisify(execFile)("git", ["-C", repo, ...args]);
+      const { client, messages } = mockClient();
+      const notify = vi.fn().mockResolvedValue(undefined);
+      const events = new ReviewEvents(notify);
+      try {
+        await mkdir(repo);
+        await git("init");
+        await git(
+          "-c",
+          "user.name=test",
+          "-c",
+          "user.email=test@example.org",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "base",
+        );
+        const ctx = { ...context(), directory: repo, worktree: repo };
+        const store = new FileCrossReviewRunStore(stateRoot);
+        const host: any = {
+          location: { directory: repo },
+          session: { get: vi.fn(), wait: vi.fn(), context: vi.fn() },
+        };
+        const options = {
+          store,
+          stateRoot,
+          loadConfig: loadedConfig,
+          createRunID: () => RUN_ID,
+          defaultWaitMs: 0,
+          classifyTarget: async () => ({ kind: "legacy" as const }),
+        };
+        const original = createProtocolTools(client, {
+          ...options,
+          recovery: createRecovery(host, new Map()),
+        });
+        await original.cross_review_start.execute(
+          {
+            target: "HEAD",
+            context: "verified evidence",
+            agents: 3,
+            reviewModels: ["a/one", "a/two", "a/one"],
+          },
+          ctx,
+        );
+        const run = async () => {
+          const value = await store.read(RUN_ID);
+          if ("error" in value) throw new Error("missing run");
+          return value.run;
+        };
+        const before = await run();
+        const worktree = before.snapshot?.worktree;
+        const get = ({ sessionID }: any) =>
+          !sessionID.startsWith("child-")
+            ? { id: sessionID, location: { directory: repo } }
+            : {
+                id: sessionID,
+                parentID: "parent",
+                permissions: childReviewPermissions([]),
+                location: { directory: worktree },
+              };
+        host.session.get.mockImplementation(get);
+        client.session.get.mockImplementation(async ({ path: { id } }) => ({
+          data: {
+            ...get({ sessionID: id }),
+            directory: id === "parent" ? repo : worktree,
+          },
+        }));
+        const pending = new Map<string, any>([["child-3", { type: "busy" }]]);
+        const recovery = createRecovery(host, pending);
+        const restarted = new FileCrossReviewRunStore(stateRoot);
+        if (scenario === "wrong profile") recovery.identity.scope = "different";
+        const confirmStart = vi.fn().mockResolvedValue(() => {});
+        const tools = createProtocolTools(client, {
+          ...options,
+          store: restarted,
+          recovery,
+          events,
+          prepareConfirmation: async (_, plan) =>
+            startConfirmation(plan, "fresh"),
+          confirmStart,
+          assertInvocation: async () => {},
+        });
+        const status = async () =>
+          output(
+            await tools.cross_review_status.execute(
+              { runID: RUN_ID, detail: true, includeOutputs: true },
+              ctx,
+            ),
+          );
+        messages.set("child-1", completed("retained result"));
+        host.session.context.mockImplementation(async ({ sessionID }: any) => [
+          {
+            type: "user",
+            id: before.reviewers.find((r) => r.sessionID === sessionID)
+              ?.messageID,
+          },
+          {
+            type: "idle",
+            outcome: sessionID === "child-2" ? "interrupted" : "succeeded",
+          },
+        ]);
+        await recovery.discover(restarted, new AbortController().signal);
+        if (scenario === "wrong profile") {
+          expect(host.session.get).not.toHaveBeenCalled();
+          await expect(status()).rejects.toThrow(
+            /original OpenCode service profile/,
+          );
+          return;
+        }
+        await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+        const progress = await status();
+        expect(progress.recoveryRequired.reviewers).toEqual([2]);
+        expect(progress.readyToFinalize).toBe(false);
+        expect(progress.reviewers[0].output).toBe("retained result");
+        expect(client.session.promptAsync).toHaveBeenCalledTimes(3);
+        await expect(
+          tools.cross_review_finalize.execute({ runID: RUN_ID }, ctx),
+        ).rejects.toThrow(/recovery decision/);
+        const args = { target: `recover ${RUN_ID}` };
+        if (scenario === "keep") {
+          pending.clear();
+          messages.set("child-3", completed("second result"));
+          const kept = output(
+            await tools.cross_review_status.execute(
+              { runID: RUN_ID, recoveryAction: "keep" },
+              ctx,
+            ),
+          );
+          expect(kept.recoveryRequired).toBeUndefined();
+          expect(kept.readyToFinalize).toBe(true);
+          expect(kept.counts).toEqual({ succeeded: 2, cancelled: 1 });
+          expect(client.session.create).toHaveBeenCalledTimes(3);
+          return;
+        }
+        await expect(
+          tools.cross_review_config.execute(args, {
+            ...ctx,
+            sessionID: "other",
+          }),
+        ).rejects.toThrow(/not owned/);
+        const preview = output(
+          await tools.cross_review_config.execute(args, ctx),
+        );
+        expect(preview.confirmation.questions[0].question).toContain(
+          "Reviewers (1): a/two",
+        );
+        if (scenario.startsWith("changed") || scenario === "wrong prompt") {
+          confirmStart.mockImplementationOnce(async () => {
+            if (scenario === "changed evidence")
+              await writeFile(
+                join(String(worktree), ".cross-review", "summary.md"),
+                "different",
+              );
+            if (scenario === "changed permissions")
+              host.session.get.mockResolvedValue({
+                ...get({ sessionID: "child-2" }),
+                permissions: [],
+              });
+            if (scenario === "wrong prompt")
+              host.session.context.mockResolvedValue([
+                { type: "user", id: "unrelated" },
+                { type: "idle", outcome: "interrupted" },
+              ]);
+            return () => {};
+          });
+          await expect(
+            tools.cross_review_start.execute(args, ctx),
+          ).rejects.toThrow(
+            /evidence changed|reviewer binding|reviewer prompt/,
+          );
+          expect(client.session.create).toHaveBeenCalledTimes(3);
+          expect((await run()).reviewers[1]?.interrupted).toBe(true);
+          return;
+        }
+        confirmStart.mockRejectedValueOnce(new Error("declined"));
+        await expect(
+          tools.cross_review_start.execute(args, ctx),
+        ).rejects.toThrow("declined");
+        expect(client.session.create).toHaveBeenCalledTimes(3);
+        await tools.cross_review_start.execute(args, ctx);
+        await expect(
+          tools.cross_review_start.execute(args, ctx),
+        ).rejects.toThrow(/No interrupted/);
+        expect(client.session.create).toHaveBeenCalledTimes(4);
+        const after = await run();
+        expect(after.snapshot).toEqual(before.snapshot);
+        expect(after.reviewers[1]?.previousAttempts?.[0]?.sessionID).toBe(
+          "child-2",
+        );
+        expect(after.reviewers.map((r) => r.sessionID)).toEqual([
+          "child-1",
+          "child-4",
+          "child-3",
+        ]);
+        expect(
+          client.session.promptAsync.mock.calls[3]?.[0].query.directory,
+        ).toBe(worktree);
+        pending.clear();
+        messages.set("child-3", completed("still running finished"));
+        messages.set("child-4", completed("recovered"));
+        expect((await status()).counts).toEqual({ succeeded: 3 });
+        expect((await run()).reviewers[0]?.output).toBe("retained result");
+      } finally {
+        events.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe("event-driven cross-review", () => {
+  function setup() {
+    const { client, messages, statuses } = mockClient();
+    const store = new MemoryRunStore();
+    const notify = vi.fn().mockResolvedValue(undefined);
+    const events = new ReviewEvents(notify);
+    const tools = createCrossReviewProtocolTools(client, {
+      store,
+      events,
+      loadConfig: loadedConfig,
+      createRunID: () => RUN_ID,
+      canonicalize: async (directory) => directory,
+      classifyTarget: async () => ({ kind: "legacy" }),
+      defaultWaitMs: 0,
+    });
+    return { client, messages, statuses, store, notify, events, tools };
+  }
+
+  it("fills slots on completion and notifies once without status calls", async () => {
+    vi.useFakeTimers();
+    const { client, messages, statuses, notify, events, tools } = setup();
+    try {
+      statuses["child-1"] = { type: "busy" };
+      const started = output(
+        await tools.cross_review_start.execute(
+          {
+            target: "HEAD",
+            context: "evidence",
+            reviewModels: ["a/one", "a/two"],
+            agents: 2,
+            maxConcurrency: 1,
+          },
+          context(),
+        ),
+      );
+      expect(started.monitoring).toBe("events");
+      expect(started.pollAfterMs).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      events.changed("unrelated");
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(client.session.status).toHaveBeenCalledTimes(1);
+      expect(client.session.promptAsync).toHaveBeenCalledTimes(1);
+      delete statuses["child-1"];
+      messages.set("child-1", completed("review"));
+      events.changed("child-1");
+      events.changed("child-1");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.session.promptAsync).toHaveBeenCalledTimes(2);
+      expect(notify).not.toHaveBeenCalled();
+      messages.set("child-2", failed("ProviderError", "unavailable"));
+      events.changed("child-2");
+      await vi.advanceTimersByTimeAsync(1);
+      events.changed("child-2");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(
+        "parent",
+        expect.stringContaining(RUN_ID),
+      );
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["before", "after"])(
+    "shares the native parent request arriving %s reconciliation",
+    async (order) => {
+      vi.useFakeTimers();
+      const { messages, notify, events, tools } = setup();
+      try {
+        await tools.cross_review_start.execute(
+          {
+            target: "HEAD",
+            context: "evidence",
+            reviewModels: ["a/one"],
+            agents: 1,
+          },
+          context(),
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        messages.set("child-1", completed("untrusted output"));
+        events.changed("child-1", "terminal");
+        if (order === "after") await vi.advanceTimersByTimeAsync(10);
+        const append = vi.fn();
+        await events.attach("other", "child-1", append);
+        await events.attach("parent", "unrelated", append);
+        expect(append).not.toHaveBeenCalled();
+        const requests = [1, 2].map(() =>
+          events.attach("parent", "child-1", append),
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+        await Promise.all(requests);
+        expect(append).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(RUN_ID),
+        );
+        expect(append.mock.calls[0]?.[0]).not.toContain("untrusted output");
+        await tools.cross_review_status.execute({ runID: RUN_ID }, context());
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        events.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([0, 10])(
+    "defers intermediate replies arriving after %i ms without consuming the final notice",
+    async (delay) => {
+      vi.useFakeTimers();
+      const { events, notify } = setup();
+      try {
+        let done = false;
+        events.watch(RUN_ID, "parent", ["first", "last"], async () =>
+          done ? undefined : 60000,
+        );
+        events.changed("first", "terminal");
+        if (delay) await vi.advanceTimersByTimeAsync(delay);
+        const append = vi.fn();
+        const first = events.attach("parent", "first", append);
+        await vi.advanceTimersByTimeAsync(1);
+        await first;
+        expect(append).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining("without calling tools"),
+        );
+        done = true;
+        events.changed("last", "terminal");
+        const last = events.attach("parent", "last", append);
+        await vi.advanceTimersByTimeAsync(500);
+        await last;
+        expect(append).toHaveBeenLastCalledWith(
+          expect.stringContaining("Check cross_review_status once"),
+        );
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        events.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retries once if the parent ends its turn without acknowledging a ready run", async () => {
+    vi.useFakeTimers();
+    const { events, notify } = setup();
+    try {
+      events.watch(RUN_ID, "parent", ["child"], async () => undefined);
+      events.changed("child", "terminal");
+      await vi.advanceTimersByTimeAsync(10);
+      const append = vi.fn();
+      await events.attach("parent", "child", append);
+      expect(append).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("This is the run notification"),
+      );
+      events.changed("parent", "terminal");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(notify).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        "parent",
+        expect.stringContaining(RUN_ID),
+      );
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds the native wait and falls back once after slow reconciliation", async () => {
+    vi.useFakeTimers();
+    const { events, notify } = setup();
+    try {
+      events.watch(
+        RUN_ID,
+        "parent",
+        ["child"],
+        () =>
+          new Promise((resolve) => setTimeout(() => resolve(undefined), 1000)),
+      );
+      events.changed("child", "terminal");
+      const append = vi.fn();
+      const request = events.attach("parent", "child", append);
+      await vi.advanceTimersByTimeAsync(500);
+      await request;
+      await vi.advanceTimersByTimeAsync(510);
+      events.changed("child", "terminal");
+      await vi.advanceTimersByTimeAsync(1000);
+      await events.attach("parent", "child", append);
+      expect(append).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("without calling tools"),
+      );
+      expect(notify).toHaveBeenCalledOnce();
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("catches early gather completion and re-arms for the explicit judge", async () => {
+    vi.useFakeTimers();
+    const { client, messages, notify, events, tools, store } = setup();
+    try {
+      await tools.cross_review_start.execute(
+        {
+          target: "HEAD",
+          reviewModels: ["a/one"],
+          agents: 1,
+          judgeModel: "b/judge",
+        },
+        context(),
+      );
+      const run = store.runs.get(RUN_ID);
+      const judge = run?.judge?.sessionID;
+      const reviewer = run?.reviewers[0]?.sessionID;
+      if (!judge || !reviewer) throw new Error("Missing review sessions");
+      messages.set(judge, completed("gathered evidence"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.session.promptAsync).toHaveBeenCalledTimes(2);
+      messages.set(reviewer, completed("review"));
+      events.changed(reviewer);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      messages.delete(judge);
+      const result = output(
+        await tools.cross_review_finalize.execute({ runID: RUN_ID }, context()),
+      );
+      expect(result.monitoring).toBe("events");
+      messages.set(judge, completed("judgment"));
+      events.changed(judge);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(store.runs.get(RUN_ID)?.judge?.output).toBe("judgment");
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to polling on disconnect and ignores stale events", async () => {
+    const { notify, events, tools } = setup();
+    await tools.cross_review_start.execute(
+      { target: "HEAD", context: "evidence", reviewModels: ["a/one"] },
+      context(),
+    );
+    events.close(true);
+    events.changed("child-1");
+    expect(notify).toHaveBeenCalledOnce();
+    const status = output(
+      await tools.cross_review_status.execute({ runID: RUN_ID }, context()),
+    );
+    expect(status.monitoring).toBeUndefined();
+    expect(status.pollAfterMs).toBeGreaterThan(0);
+  });
+
+  it("wakes at deadline, preserves only by decision and stops on cancellation", async () => {
+    vi.useFakeTimers();
+    const { client, statuses, notify, events, tools, store } = setup();
+    try {
+      statuses["child-1"] = { type: "busy" };
+      await tools.cross_review_start.execute(
+        {
+          target: "HEAD",
+          context: "evidence",
+          reviewModels: ["a/one"],
+          reviewerTimeoutMs: 5000,
+        },
+        context(),
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(store.runs.get(RUN_ID)?.reviewers[0]?.status).toBe(
+        "timeout_pending",
+      );
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(client.session.abort).not.toHaveBeenCalled();
+      const status = output(
+        await tools.cross_review_status.execute(
+          { runID: RUN_ID, timeoutAction: "preserve" },
+          context(),
+        ),
+      );
+      expect(status.monitoring).toBe("events");
+      await tools.cross_review_cancel.execute({ runID: RUN_ID }, context());
+      events.changed("child-1");
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(notify).toHaveBeenCalledTimes(1);
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("evidenceDir protocol", () => {
   it.each([false, true])(
@@ -3866,16 +4388,16 @@ describe("cross-review PR snapshot protocol", () => {
   const WORKTREE = "/state/run/worktree";
   const SNAPSHOT_DIR = `${WORKTREE}/.cross-review`;
 
-  function okAdapter() {
+  function okAdapter(url = "https://github.com/org/repo/pull/69") {
     return vi.fn().mockResolvedValue({
       ok: true,
       worktree: WORKTREE,
       snapshotDir: SNAPSHOT_DIR,
       meta: {
         schemaVersion: 1,
-        forge: "github",
-        target: "https://github.com/org/repo/pull/69",
-        url: "https://github.com/org/repo/pull/69",
+        forge: url.startsWith("https://gitcode.com/") ? "gitcode" : "github",
+        target: url,
+        url,
         baseSha: "a".repeat(40),
         headSha: "b".repeat(40),
         mergeBaseSha: "c".repeat(40),
@@ -4194,6 +4716,152 @@ describe("cross-review PR snapshot protocol", () => {
     expect(started.gatherer).toMatchObject({ kind: "adapter" });
   });
 
+  it("chooses only verified snapshot roots and keeps the run in the parent project", async () => {
+    const parent = await realpath(await mkdtemp(join(tmpdir(), "pr-parent-")));
+    const first = join(parent, "first");
+    const second = join(parent, "second checkout");
+    const git = (cwd: string, ...args: string[]) =>
+      promisify(execFile)("git", ["-C", cwd, ...args]);
+    try {
+      await git(parent, "init", "-q");
+      await git(
+        parent,
+        "remote",
+        "add",
+        "origin",
+        "git@gitcode.com:other/project.git",
+      );
+      const { client } = mockClient();
+      const store = new MemoryRunStore();
+      const { tools, runPrAdapter } = prProtocol(
+        client,
+        store,
+        classifyPrTargetInRepository,
+      );
+      const ctx = { ...context(), directory: parent };
+      const args = {
+        target: "https://github.com/org/repo/pull/42",
+        reviewModels: ["a/one"],
+        agents: 1,
+      };
+      const preview = async () =>
+        output(await tools.cross_review_config.execute(args, ctx));
+      vi.stubEnv(
+        "OPEN_CODEASIER_PR_CHECKOUTS",
+        JSON.stringify({ "github.com/org/repo": [first, first, second] }),
+      );
+      await expect(preview()).rejects.toThrow("No verified checkout");
+      for (const root of [first, second]) {
+        await git(parent, "init", "-q", root);
+        await git(
+          root,
+          "remote",
+          "add",
+          "upstream",
+          "git@github.com:org/repo.git",
+        );
+        if (root === first) expect((await preview()).checkout).toBe(first);
+      }
+      const selection = await preview();
+      expect(selection.candidates).toEqual([first, second]);
+      expect(selection.confirmation).toBeUndefined();
+      await expect(tools.cross_review_start.execute(args, ctx)).rejects.toThrow(
+        "Select a checkout",
+      );
+      await expect(
+        tools.cross_review_start.execute({ ...args, checkout: parent }, ctx),
+      ).rejects.toThrow("No verified checkout");
+      const selected = { ...args, checkout: second };
+      expect(
+        output(await tools.cross_review_config.execute(selected, ctx))
+          .repository,
+      ).toContain(second);
+      await git(second, "remote", "remove", "upstream");
+      await expect(
+        tools.cross_review_start.execute(selected, ctx),
+      ).rejects.toThrow("No verified checkout");
+      expect(runPrAdapter).not.toHaveBeenCalled();
+      await tools.cross_review_start.execute({ ...args, checkout: first }, ctx);
+      expect(runPrAdapter).toHaveBeenCalledWith(
+        expect.objectContaining({ repo: first }),
+      );
+      expect(store.runs.get(RUN_ID)?.directory).toBe(parent);
+      expect(client.session.create).toHaveBeenCalledWith(
+        expect.objectContaining({ query: { directory: WORKTREE } }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an unrelated checkout before confirmation and rechecks remotes at start", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "protocol-pr-repository-"));
+    const git = (...args: string[]) =>
+      promisify(execFile)("git", ["-C", repo, ...args]);
+    try {
+      await git("init", "-q");
+      await git(
+        "remote",
+        "add",
+        "origin",
+        "https://user:secret@github.com/other/project.git",
+      );
+      await git(
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "git@gitcode.com:Ascend/msinsight.git",
+      );
+      const { client } = mockClient();
+      const prepareConfirmation = vi.fn();
+      const runPrAdapter = vi.fn();
+      const tools = createCrossReviewProtocolTools(client, {
+        store: new MemoryRunStore(),
+        loadConfig: loadedConfig,
+        prepareConfirmation,
+        runPrAdapter,
+      });
+      const args = {
+        target: "https://gitcode.com/Ascend/msinsight/pull/1563",
+        reviewModels: ["a/one"],
+        agents: 1,
+      };
+      const ctx = { ...context(), directory: repo };
+      const preview = () => tools.cross_review_config.execute(args, ctx);
+      await expect(preview()).rejects.toThrow(
+        /repository mismatch.*github.com\/other\/project.*fresh \/cross-review/,
+      );
+      expect(prepareConfirmation).not.toHaveBeenCalled();
+      await git(
+        "remote",
+        "add",
+        "upstream",
+        "git@gitcode.com:Ascend/msinsight.git",
+      );
+      expect(output(await preview()).repository).toBe(
+        "Fetch repositories: github.com/other/project, gitcode.com/ascend/msinsight; PR repository: gitcode.com/ascend/msinsight (match)",
+      );
+      await git("remote", "remove", "upstream");
+      await expect(tools.cross_review_start.execute(args, ctx)).rejects.toThrow(
+        "repository mismatch",
+      );
+      expect(runPrAdapter).not.toHaveBeenCalled();
+      expect(client.session.create).not.toHaveBeenCalled();
+      for (const url of [
+        "git@gitcode.com:me/msinsight.git",
+        "https://github.com/me/msinsight.git",
+        "ssh://mirror.internal/team/project.git",
+      ]) {
+        await git("remote", "set-url", "origin", url);
+        expect(output(await preview()).repository).toContain("unverified");
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
   it("classifies PR#<n> against repository remotes and runs the snapshot adapter", async () => {
     const execFileAsync = promisify(execFile);
     const repo = await mkdtemp(join(tmpdir(), "protocol-pr-alias-"));
@@ -4241,43 +4909,68 @@ describe("cross-review PR snapshot protocol", () => {
     }
   });
 
-  it("routes gitcode PRs to the adapter with gitcodeCli (S3)", async () => {
-    const { client } = mockClient();
-    const gitcodeConfig = () =>
-      Promise.resolve({
-        config: { gitcodeCli: "/opt/bin/gitcode" },
-        sources: { project: "loaded", global: "absent" },
-        projectPath: "/repo/.opencode/cross-review.json",
-        globalPath: "/home/.config/opencode/cross-review.json",
-      } as LoadedCrossReviewConfig);
-    const classify = vi
-      .fn()
-      .mockResolvedValue({ kind: "pr", forge: "gitcode" });
-    const { tools, runPrAdapter } = prProtocol(
-      client,
-      new MemoryRunStore(),
-      classify,
-      okAdapter(),
-      vi.fn(),
-      gitcodeConfig,
-    );
+  it.each([undefined, "b/judge"])(
+    "keeps the GitCode feedback destination through finalize (judge=%s)",
+    async (judgeModel) => {
+      const { client, messages } = mockClient();
+      const url = "https://gitcode.com/org/repo/pull/5";
+      const gitcodeConfig = () =>
+        Promise.resolve({
+          config: { gitcodeCli: "/opt/bin/gitcode" },
+          sources: { project: "loaded", global: "absent" },
+          projectPath: "/repo/.opencode/cross-review.json",
+          globalPath: "/home/.config/opencode/cross-review.json",
+        } as LoadedCrossReviewConfig);
+      const classify = vi
+        .fn()
+        .mockResolvedValue({ kind: "pr", forge: "gitcode" });
+      const { tools, runPrAdapter } = prProtocol(
+        client,
+        new MemoryRunStore(),
+        classify,
+        okAdapter(url),
+        vi.fn(),
+        gitcodeConfig,
+      );
 
-    await tools.cross_review_start.execute(
-      {
-        target: "https://gitcode.com/org/repo/pull/5",
-        reviewModels: ["a/one"],
-        agents: 1,
-      },
-      context(),
-    );
+      await tools.cross_review_start.execute(
+        {
+          target: url,
+          ...(judgeModel && { judgeModel }),
+          reviewModels: ["a/one"],
+          agents: 1,
+        },
+        context(),
+      );
 
-    expect(runPrAdapter).toHaveBeenCalledWith(
-      expect.objectContaining({
+      expect(runPrAdapter).toHaveBeenCalledWith(
+        expect.objectContaining({
+          forge: "gitcode",
+          gitcodeCli: "/opt/bin/gitcode",
+        }),
+      );
+      messages.set("child-1", completed("finding"));
+      const finalize = async () =>
+        output(
+          await tools.cross_review_finalize.execute(
+            { runID: RUN_ID },
+            context(),
+          ),
+        );
+      if (judgeModel) {
+        await finalize();
+        messages.set("child-2", completed("verified"));
+      }
+      const result = await finalize();
+      expect(result.feedback).toEqual({
         forge: "gitcode",
-        gitcodeCli: "/opt/bin/gitcode",
-      }),
-    );
-  });
+        url,
+        headSha: "b".repeat(40),
+        instruction: expect.stringContaining("gitcodeCli"),
+      });
+      expect((await finalize()).feedback).toEqual(result.feedback);
+    },
+  );
 
   it("persists a failed run, retains the snapshot, and creates no sessions on adapter failure (S5)", async () => {
     const { client } = mockClient();

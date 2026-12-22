@@ -49,6 +49,28 @@ npx open-codeasier uninstall --project .
 
 ### OpenCode V2 (2.4.1)
 
+When `cross_review_start`, `cross_review_status`, or `cross_review_finalize` returns `monitoring: "events"`, the parent can end its turn. The plugin advances the queue on child execution events and schedules deadline checks. It sends the parent a run notification when a decision or finalization is needed. Check status once on a run notification or after restarting the server to resume monitoring. Event mode returns status immediately and omits `pollAfterMs`. V1, hosts without `session.synthetic`, and disconnected event streams use the polling protocol described below.
+
+For explicit GitHub or GitCode PR URLs, an exact fetch remote in the current checkout takes precedence. To review another repository without moving the session, set an optional JSON map in the environment before starting OpenCode:
+
+```sh
+export OPEN_CODEASIER_PR_CHECKOUTS='{"github.com/org/project":["/work/project","/work/project-fork"]}'
+```
+
+Use lowercase `host/owner/repo` keys and 1-16 absolute checkout roots per key. Only configured roots with an exact matching fetch remote qualify. A single match appears in the startup confirmation. With multiple matches, select a checkout before confirming. The parent retains its configuration, permissions and run ownership; the selected checkout supplies the isolated PR snapshot. Missing or invalid matches for a configured key stop the review. Without a mapping, obviously unrelated checkouts (all known remotes differ in both host and repository name) are rejected; potential forks and mirrors show an unverified notice. Bare PR numbers still refer to the current project.
+
+OpenCode may wake the parent with a native `<background-result>` for each child. When possible, the plugin adds the run notification to that same model request. It waits up to 250 ms for reconciliation in the context hook. If no matching request takes the notification within 250 ms of readiness, the plugin queues a separate message. Wait for the run notification before checking status; a child reply alone does not mean the run is ready.
+
+For intermediate child replies the plugin asks the parent to end the turn without tools or a progress report. This guidance does not suppress OpenCode's native model request or prevent explicit user progress checks. If a run notification attached to a native request goes unacknowledged for 30 seconds, the plugin queues one reminder. Status, finalization or cancellation clears the pending reminder.
+
+**Recovering a V2 run.** Reopen the original parent session and directory with the same service profile. When the project plugin loads, event-capable hosts scan unexpired runs created by this version and reattach monitoring. For older manifests, or if no notification arrives, ask the parent to check `cross_review_status` with the original run ID. Do not start another review of the PR. The default retention window is seven days since the last manifest update.
+
+If status returns `recoveryRequired`, issue `/cross-review recover <runID>` in that parent. Confirm the displayed interrupted slots and additional cost. The plugin keeps successful results and quorum, verifies the original worktree and pinned commit, and starts fresh read-only child sessions for interrupted reviewers only. It does not resume a partial model response. To skip the retry, explicitly ask to keep partial results (`recoveryAction: "keep"`); quorum still applies. Timeout decisions remain separate. A missing snapshot, unknown child binding or another live owner process blocks takeover. Gatherer and Judge phases resume ordinary monitoring; selective retries apply only to reviewers.
+
+GitCode `/merge_requests/<number>` URLs retain their owner and repository through preview and start. Only the GitCode CLI lookup uses the equivalent `/pull/<number>` URL, so a fork's `origin` cannot redirect the lookup to its own PR number.
+
+When you explicitly request posting verified GitCode findings, the parent uses the configured `gitcodeCli` for comments, checks the reviewed PR head, and targets the base repository explicitly with `-R`. Review completion alone does not post comments.
+
 Use the runtime **and** install the assets with `--opencode-v2`. For a published version that includes V2 support, run the following in the intended user profile:
 
 ```bash

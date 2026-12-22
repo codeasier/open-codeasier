@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -16,10 +17,7 @@ export const EVIDENCE_PACK_GIT_ENTRY_ERROR =
   "Evidence pack must not include .git";
 
 /** Capture validated bytes before dispatch; later source edits cannot change the review. */
-export async function readEvidencePack(
-  project: string,
-  evidenceDir: string,
-): Promise<EvidencePack> {
+async function collectFiles(project: string, evidenceDir: string) {
   if (
     typeof evidenceDir !== "string" ||
     !evidenceDir.trim() ||
@@ -61,6 +59,24 @@ export async function readEvidencePack(
   if (!(await lstat(path)).isDirectory())
     throw new Error("evidenceDir must be a directory (not a symlink)");
   await walk(path, "");
+  return files;
+}
+
+export async function evidenceDigest(worktree: string) {
+  const files = await collectFiles(worktree, ".cross-review");
+  const hash = createHash("sha256");
+  for (const name of [...files.keys()].sort()) {
+    const bytes = files.get(name);
+    if (bytes) hash.update(JSON.stringify([name, bytes.length])).update(bytes);
+  }
+  return hash.digest("hex");
+}
+
+export async function readEvidencePack(
+  project: string,
+  evidenceDir: string,
+): Promise<EvidencePack> {
+  const files = await collectFiles(project, evidenceDir);
   const summary = files.get("summary.md")?.toString("utf8");
   if (!summary?.trim())
     throw new Error("Evidence pack requires a nonblank summary.md");
