@@ -13,6 +13,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
+import { ReviewEvents } from "../src/cross-review/events.js";
 import { pendingPermission } from "./helpers/permission.js";
 import { classifyPrTargetInRepository } from "../src/cross-review/pr-target.js";
 import {
@@ -260,6 +261,233 @@ function protocol(
 function output(result: unknown) {
   return JSON.parse((result as { output: string }).output);
 }
+
+describe("event-driven cross-review", () => {
+  function setup() {
+    const { client, messages, statuses } = mockClient();
+    const store = new MemoryRunStore();
+    const notify = vi.fn().mockResolvedValue(undefined);
+    const events = new ReviewEvents(notify);
+    const tools = createCrossReviewProtocolTools(client, {
+      store,
+      events,
+      loadConfig: loadedConfig,
+      createRunID: () => RUN_ID,
+      canonicalize: async (directory) => directory,
+      classifyTarget: async () => ({ kind: "legacy" }),
+      defaultWaitMs: 0,
+    });
+    return { client, messages, statuses, store, notify, events, tools };
+  }
+
+  it("fills slots on completion and notifies once without status calls", async () => {
+    vi.useFakeTimers();
+    const { client, messages, statuses, notify, events, tools } = setup();
+    try {
+      statuses["child-1"] = { type: "busy" };
+      const started = output(
+        await tools.cross_review_start.execute(
+          {
+            target: "HEAD",
+            context: "evidence",
+            reviewModels: ["a/one", "a/two"],
+            agents: 2,
+            maxConcurrency: 1,
+          },
+          context(),
+        ),
+      );
+      expect(started.monitoring).toBe("events");
+      expect(started.pollAfterMs).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      events.changed("unrelated");
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(client.session.status).toHaveBeenCalledTimes(1);
+      expect(client.session.promptAsync).toHaveBeenCalledTimes(1);
+      delete statuses["child-1"];
+      messages.set("child-1", completed("review"));
+      events.changed("child-1");
+      events.changed("child-1");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.session.promptAsync).toHaveBeenCalledTimes(2);
+      expect(notify).not.toHaveBeenCalled();
+      messages.set("child-2", failed("ProviderError", "unavailable"));
+      events.changed("child-2");
+      await vi.advanceTimersByTimeAsync(1);
+      events.changed("child-2");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(
+        "parent",
+        expect.stringContaining(RUN_ID),
+      );
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["before", "after"])(
+    "shares the native parent request arriving %s reconciliation",
+    async (order) => {
+      vi.useFakeTimers();
+      const { messages, notify, events, tools } = setup();
+      try {
+        await tools.cross_review_start.execute(
+          {
+            target: "HEAD",
+            context: "evidence",
+            reviewModels: ["a/one"],
+            agents: 1,
+          },
+          context(),
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        messages.set("child-1", completed("untrusted output"));
+        events.changed("child-1", "terminal");
+        if (order === "after") await vi.advanceTimersByTimeAsync(10);
+        const append = vi.fn();
+        await events.attach("other", "child-1", append);
+        await events.attach("parent", "unrelated", append);
+        expect(append).not.toHaveBeenCalled();
+        const requests = [1, 2].map(() =>
+          events.attach("parent", "child-1", append),
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+        await Promise.all(requests);
+        expect(append).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(RUN_ID),
+        );
+        expect(append.mock.calls[0]?.[0]).not.toContain("untrusted output");
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        events.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("bounds the native wait and falls back once after slow reconciliation", async () => {
+    vi.useFakeTimers();
+    const { events, notify } = setup();
+    try {
+      events.watch(
+        RUN_ID,
+        "parent",
+        ["child"],
+        () =>
+          new Promise((resolve) => setTimeout(() => resolve(undefined), 1000)),
+      );
+      events.changed("child", "terminal");
+      const append = vi.fn();
+      const request = events.attach("parent", "child", append);
+      await vi.advanceTimersByTimeAsync(500);
+      await request;
+      await vi.advanceTimersByTimeAsync(510);
+      events.changed("child", "terminal");
+      await vi.advanceTimersByTimeAsync(1000);
+      await events.attach("parent", "child", append);
+      expect(append).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenCalledOnce();
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("catches early gather completion and re-arms for the explicit judge", async () => {
+    vi.useFakeTimers();
+    const { client, messages, notify, events, tools, store } = setup();
+    try {
+      await tools.cross_review_start.execute(
+        {
+          target: "HEAD",
+          reviewModels: ["a/one"],
+          agents: 1,
+          judgeModel: "b/judge",
+        },
+        context(),
+      );
+      const run = store.runs.get(RUN_ID);
+      const judge = run?.judge?.sessionID;
+      const reviewer = run?.reviewers[0]?.sessionID;
+      if (!judge || !reviewer) throw new Error("Missing review sessions");
+      messages.set(judge, completed("gathered evidence"));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.session.promptAsync).toHaveBeenCalledTimes(2);
+      messages.set(reviewer, completed("review"));
+      events.changed(reviewer);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      messages.delete(judge);
+      const result = output(
+        await tools.cross_review_finalize.execute({ runID: RUN_ID }, context()),
+      );
+      expect(result.monitoring).toBe("events");
+      messages.set(judge, completed("judgment"));
+      events.changed(judge);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect(store.runs.get(RUN_ID)?.judge?.output).toBe("judgment");
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to polling on disconnect and ignores stale events", async () => {
+    const { notify, events, tools } = setup();
+    await tools.cross_review_start.execute(
+      { target: "HEAD", context: "evidence", reviewModels: ["a/one"] },
+      context(),
+    );
+    events.close(true);
+    events.changed("child-1");
+    expect(notify).toHaveBeenCalledOnce();
+    const status = output(
+      await tools.cross_review_status.execute({ runID: RUN_ID }, context()),
+    );
+    expect(status.monitoring).toBeUndefined();
+    expect(status.pollAfterMs).toBeGreaterThan(0);
+  });
+
+  it("wakes at deadline, preserves only by decision and stops on cancellation", async () => {
+    vi.useFakeTimers();
+    const { client, statuses, notify, events, tools, store } = setup();
+    try {
+      statuses["child-1"] = { type: "busy" };
+      await tools.cross_review_start.execute(
+        {
+          target: "HEAD",
+          context: "evidence",
+          reviewModels: ["a/one"],
+          reviewerTimeoutMs: 5000,
+        },
+        context(),
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(store.runs.get(RUN_ID)?.reviewers[0]?.status).toBe(
+        "timeout_pending",
+      );
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(client.session.abort).not.toHaveBeenCalled();
+      const status = output(
+        await tools.cross_review_status.execute(
+          { runID: RUN_ID, timeoutAction: "preserve" },
+          context(),
+        ),
+      );
+      expect(status.monitoring).toBe("events");
+      await tools.cross_review_cancel.execute({ runID: RUN_ID }, context());
+      events.changed("child-1");
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(notify).toHaveBeenCalledTimes(1);
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("evidenceDir protocol", () => {
   it.each([false, true])(

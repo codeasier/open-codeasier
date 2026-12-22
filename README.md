@@ -49,6 +49,10 @@ npx open-codeasier uninstall --project .
 
 ### OpenCode V2 (2.4.1)
 
+When `cross_review_start`, `cross_review_status`, or `cross_review_finalize` returns `monitoring: "events"`, the parent can end its turn. The plugin advances the queue on child execution events and schedules deadline checks. It sends the parent a run notification when a decision or finalization is needed. Check status once on a run notification or after restarting the server to resume monitoring. Event mode returns status immediately and omits `pollAfterMs`. V1, hosts without `session.synthetic`, and disconnected event streams use the polling protocol described below.
+
+OpenCode may wake the parent with a native `<background-result>` for each child. When possible, the plugin adds the run notification to that same model request. It waits up to 250 ms for reconciliation in the context hook. If no matching request takes the notification within 250 ms of readiness, the plugin queues a separate message. Wait for the run notification before checking status; a child reply alone does not mean the run is ready.
+
 Use the runtime **and** install the assets with `--opencode-v2`. For a published version that includes V2 support, run the following in the intended user profile:
 
 ```bash

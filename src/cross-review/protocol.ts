@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ReviewEvents } from "./events.js";
 import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tool } from "@opencode-ai/plugin";
@@ -168,6 +169,7 @@ type ProtocolContext = {
 };
 
 type ProtocolOptions = {
+  events?: ReviewEvents;
   assertInvocation?: CrossReviewInvocationCheck;
   prepareConfirmation?: CrossReviewPrepareConfirmation;
   confirmStart?: CrossReviewConfirmStart;
@@ -746,11 +748,12 @@ function progress(
   includeOutputs: boolean,
   detail: boolean,
   timestamp: number,
+  background = false,
 ) {
   const counts: Record<string, number> = {};
   for (const reviewer of run.reviewers)
     counts[reviewer.status] = (counts[reviewer.status] ?? 0) + 1;
-  const pollAfter = pollAfterMs(run, timestamp);
+  const pollAfter = background ? undefined : pollAfterMs(run, timestamp);
   const compact = {
     runID: run.runID,
     phase: run.phase,
@@ -758,7 +761,12 @@ function progress(
     counts,
     readyToFinalize: isReadyToFinalize(run),
     pollAfterMs: pollAfter,
-    summary: progressSummary(run, counts, pollAfter),
+    ...(background && { monitoring: "events" }),
+    summary:
+      progressSummary(run, counts, pollAfter) +
+      (background
+        ? "\nBackground monitoring active. End this turn and wait for the run notification; do not poll."
+        : ""),
     ...(run.snapshot === undefined ? {} : { snapshot: run.snapshot }),
     ...(pendingTimeouts(run).length === 0
       ? {}
@@ -1813,6 +1821,53 @@ export function createCrossReviewProtocolTools(
     });
   }
 
+  function monitor(run: CrossReviewRun) {
+    const events = options.events;
+    if (!events?.available) return false;
+    const { runID, ownerSessionID, directory } = run;
+    if (runFinishedWaiting(run)) {
+      events.stop(runID);
+      return false;
+    }
+    const children = [run.gatherer, ...run.reviewers, run.judge].flatMap(
+      (entry) => (entry ? [entry.sessionID] : []),
+    );
+    return events.watch(runID, ownerSessionID, children, async (abort) => {
+      const context = { sessionID: ownerSessionID, directory, abort };
+      return withAuthorizedRun(runID, context, async (current, save) => {
+        abort.throwIfAborted();
+        if (!runFinishedWaiting(current))
+          await reconcile(current, save, context);
+        if (runFinishedWaiting(current)) return undefined;
+        const timestamp = now();
+        const entries =
+          current.phase === "reviewing"
+            ? current.reviewers
+            : [
+                current.phase === "gathering"
+                  ? current.gatherer
+                  : current.judge,
+              ];
+        let next = Infinity;
+        for (const entry of entries) {
+          if (!entry) continue;
+          if (entry.status === "queued" && current.phase !== "reviewing")
+            return 0;
+          if (!ACTIVE_REVIEWER_STATUSES.has(entry.status)) continue;
+          next = Math.min(next, entry.deadlineAt ?? Infinity);
+          // One recovery check for ambiguous dispatch, never a recurring tick.
+          if (entry.status === "starting" && entry.startedAt !== undefined) {
+            const grace = entry.startedAt + STARTING_GRACE_MS;
+            if (grace > timestamp) next = Math.min(next, grace);
+          }
+        }
+        if (!Number.isFinite(next))
+          throw new Error("Missing cross-review deadline");
+        return Math.max(0, next - timestamp);
+      });
+    });
+  }
+
   const configPreview = tool({
     description:
       "Preview the target and resolved cross-review configuration without creating sessions; requires the user's explicit /cross-review <target> command in the current turn, from a primary session. Ask the returned confirmation.questions verbatim with the question tool and wait for explicit Start cross-review before starting. Never preview or solicit escalation from natural-language review intent or command mentions",
@@ -2314,7 +2369,7 @@ export function createCrossReviewProtocolTools(
           }
           return result(
             `Cross-review started: ${args.target}`,
-            progress(stored, false, true, now()),
+            progress(stored, false, true, now(), monitor(stored)),
           );
         });
       } catch (error) {
@@ -2336,7 +2391,7 @@ export function createCrossReviewProtocolTools(
 
   const status = tool({
     description:
-      "Poll and advance one asynchronous cross-review run, or resolve its pending timeout with an explicit preserve/abort action; invoke only for an authorized cross-review run from primary sessions. Do not pass timeoutAction on ordinary polls; the default result is compact",
+      "Check and advance one authorized cross-review run from its primary session. When monitoring is events, wait for a run notification instead of polling. Do not pass timeoutAction on ordinary polls; the default result is compact",
     args: {
       runID: tool.schema.string().uuid(),
       detail: tool.schema
@@ -2354,7 +2409,10 @@ export function createCrossReviewProtocolTools(
         .describe(TIMEOUT_ACTION_DESCRIPTION),
     },
     async execute(args, context) {
-      const waitBudgetMs = args.waitMs ?? configuredDefaultWaitMs;
+      const waitBudgetMs = options.events?.available
+        ? 0
+        : (args.waitMs ?? configuredDefaultWaitMs);
+      let background = false;
       let initialSnapshot: string | undefined;
       let finishedWaiting = false;
 
@@ -2374,6 +2432,7 @@ export function createCrossReviewProtocolTools(
         latestRun = run;
         initialSnapshot = runSnapshot(run);
         finishedWaiting = runFinishedWaiting(run);
+        background = monitor(run);
       });
 
       if (waitBudgetMs > 0 && !finishedWaiting) {
@@ -2411,6 +2470,7 @@ export function createCrossReviewProtocolTools(
         args.includeOutputs ?? false,
         args.detail ?? false,
         now(),
+        background,
       );
       const payloadWarning =
         "warning" in payload && typeof payload.warning === "string"
@@ -2522,6 +2582,7 @@ export function createCrossReviewProtocolTools(
             await save();
           }
           run.phase = "cancelled";
+          options.events?.stop(run.runID);
           await save();
           const cleanupWarning = await cleanupSnapshot(run);
           return result(
@@ -2535,7 +2596,7 @@ export function createCrossReviewProtocolTools(
 
   const finalize = tool({
     description:
-      "Finalize an asynchronous cross-review run or start its explicit judge once reviewers or the explicit judge are terminal; rejects while work is still active — poll cross_review_status until readyToFinalize=true, or resolve a pending timeout with timeoutAction first",
+      "Finalize an asynchronous cross-review run or start its explicit judge once reviewers or the explicit judge are terminal; rejects while work is still active. Wait for readyToFinalize=true from cross_review_status, or resolve a pending timeout with timeoutAction first",
     args: { runID: tool.schema.string().uuid() },
     async execute(args, context) {
       return withExpiredRunReclaim(() =>
@@ -2667,7 +2728,7 @@ export function createCrossReviewProtocolTools(
             await reconcileJudge(run, {}, save, context);
             return result(
               `Cross-review judge started: ${run.target}`,
-              progress(run, false, true, now()),
+              progress(run, false, true, now(), monitor(run)),
             );
           }
 

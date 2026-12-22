@@ -126,6 +126,8 @@ export type V2CommandDefinition = {
 };
 
 export type V2ContextEvent = {
+  system?: { type: "text"; text: string }[];
+  messages?: readonly { role: string; metadata?: Record<string, unknown> }[];
   sessionID: string;
   agent: string;
   tools: Record<string, { description: string; input: unknown }>;
@@ -155,6 +157,11 @@ export type V2Host = {
     ): Promise<V2Registration>;
   };
   session: {
+    synthetic?(input: {
+      sessionID: string;
+      text: string;
+      delivery: "queue";
+    }): Promise<unknown>;
     create(
       input: {
         parentID?: string | null;
