@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- Monitor cross-review runs through OpenCode V2 session events. When the host
+  provides `session.synthetic`, start, status, and finalize return
+  `monitoring: "events"` and omit `pollAfterMs`: the plugin advances the
+  reviewer queue and deadline checks from child execution events, attaches a
+  run notification to a matching native parent request when possible (waiting
+  up to 250 ms), and otherwise queues a separate message; if the attached
+  notification is unacknowledged for 30 seconds, it queues one reminder.
+  Event-capable hosts scan unexpired active runs created by this version on
+  plugin load and reattach monitoring. Disconnected event streams and hosts
+  without `session.synthetic` keep the polling protocol.
+- Support cross-repository PR snapshots from configured checkout roots.
+  `OPEN_CODEASIER_PR_CHECKOUTS` maps lowercase `host/owner/repo` keys to 1-16
+  absolute checkout roots whose fetch remotes match the key; a single match is
+  shown in the startup confirmation, and multiple matches return `candidates`
+  that must be selected before previewing again with `checkout`. The selected
+  checkout is bound to the confirmation plan and re-verified before adapter
+  I/O. Obviously unrelated checkouts are rejected, potential forks and mirrors
+  show an unverified notice, and bare PR numbers still refer to the current
+  project. GitCode `/merge_requests/<n>` URLs are recognized as PR targets and
+  keep their owner and repository through preview and start, using the
+  equivalent `/pull/<n>` URL only for the GitCode CLI lookup.
+- Recover interrupted OpenCode V2 cross-review runs. Reviewers interrupted
+  before completion are reported as `recoveryRequired` with the exact
+  `/cross-review recover <runID>` command; finalization is blocked until the
+  user issues that command and confirms the interrupted slots and additional
+  cost, or explicitly keeps partial results with `recoveryAction: "keep"`.
+  Recovery keeps successful results and quorum, verifies the original snapshot
+  worktree, pinned commit, and evidence digest, and starts fresh read-only child
+  sessions only for interrupted reviewers without resuming partial responses.
+  Missing snapshots, changed child bindings, and another live owner process
+  block takeover. Run manifests persist the recovery identity, evidence digest,
+  and previous attempts.
+- Include GitCode feedback provenance in finalize results and document posting
+  verified findings only on explicit user request with the configured
+  `gitcodeCli` (`pr comment` with an explicit `-R` base repository, live PR
+  head verification, and existing-comment checks), never falling back to `gh`.
+
 ## [0.4.0] - 2026-11-24
 
 ### Added
@@ -457,7 +498,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a read-only, SDK-backed session review tool.
 - Add project and global installation support for packaged workflow assets.
 
-[Unreleased]: https://github.com/codeasier/open-codeasier/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/codeasier/open-codeasier/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/codeasier/open-codeasier/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/codeasier/open-codeasier/compare/v0.3.8...v0.4.0
 [0.3.8]: https://github.com/codeasier/open-codeasier/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/codeasier/open-codeasier/compare/v0.3.6...v0.3.7
