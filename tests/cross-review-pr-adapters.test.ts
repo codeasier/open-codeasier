@@ -421,6 +421,25 @@ describe("runGithubPrSnapshot", () => {
 });
 
 describe("runGitcodePrSnapshot", () => {
+  it("keeps the upstream repository when resolving GitCode merge request URLs", async () => {
+    const repo = tmpdir();
+    let requested;
+    await runGitcodePrSnapshot(
+      flags(
+        repo,
+        "https://gitcode.com/Ascend/msinsight/merge_requests/1602?tab=files",
+        join(repo, "wt"),
+        join(repo, "wt/.cross-review"),
+      ),
+      join(repo, "gitcode"),
+      async (_, args) => {
+        requested = args[2];
+        throw new Error("stop after view");
+      },
+    );
+    expect(requested).toBe("https://gitcode.com/Ascend/msinsight/pull/1602");
+  });
+
   it("fails with setup guidance when the CLI is missing", async () => {
     const repo = await mkdtemp(join(tmpdir(), "pr-adapter-repo-"));
     tracked.push(repo);

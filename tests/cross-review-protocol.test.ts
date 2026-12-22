@@ -3,6 +3,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -359,6 +360,8 @@ describe("event-driven cross-review", () => {
           expect.stringContaining(RUN_ID),
         );
         expect(append.mock.calls[0]?.[0]).not.toContain("untrusted output");
+        await tools.cross_review_status.execute({ runID: RUN_ID }, context());
+        await vi.advanceTimersByTimeAsync(60_000);
         expect(notify).not.toHaveBeenCalled();
       } finally {
         events.close();
@@ -366,6 +369,67 @@ describe("event-driven cross-review", () => {
       }
     },
   );
+
+  it.each([0, 10])(
+    "defers intermediate replies arriving after %i ms without consuming the final notice",
+    async (delay) => {
+      vi.useFakeTimers();
+      const { events, notify } = setup();
+      try {
+        let done = false;
+        events.watch(RUN_ID, "parent", ["first", "last"], async () =>
+          done ? undefined : 60000,
+        );
+        events.changed("first", "terminal");
+        if (delay) await vi.advanceTimersByTimeAsync(delay);
+        const append = vi.fn();
+        const first = events.attach("parent", "first", append);
+        await vi.advanceTimersByTimeAsync(1);
+        await first;
+        expect(append).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining("without calling tools"),
+        );
+        done = true;
+        events.changed("last", "terminal");
+        const last = events.attach("parent", "last", append);
+        await vi.advanceTimersByTimeAsync(500);
+        await last;
+        expect(append).toHaveBeenLastCalledWith(
+          expect.stringContaining("Check cross_review_status once"),
+        );
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        events.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retries once if the parent ends its turn without acknowledging a ready run", async () => {
+    vi.useFakeTimers();
+    const { events, notify } = setup();
+    try {
+      events.watch(RUN_ID, "parent", ["child"], async () => undefined);
+      events.changed("child", "terminal");
+      await vi.advanceTimersByTimeAsync(10);
+      const append = vi.fn();
+      await events.attach("parent", "child", append);
+      expect(append).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("This is the run notification"),
+      );
+      events.changed("parent", "terminal");
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(notify).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        "parent",
+        expect.stringContaining(RUN_ID),
+      );
+    } finally {
+      events.close();
+      vi.useRealTimers();
+    }
+  });
 
   it("bounds the native wait and falls back once after slow reconciliation", async () => {
     vi.useFakeTimers();
@@ -387,7 +451,9 @@ describe("event-driven cross-review", () => {
       events.changed("child", "terminal");
       await vi.advanceTimersByTimeAsync(1000);
       await events.attach("parent", "child", append);
-      expect(append).not.toHaveBeenCalled();
+      expect(append).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("without calling tools"),
+      );
       expect(notify).toHaveBeenCalledOnce();
     } finally {
       events.close();
@@ -4420,6 +4486,152 @@ describe("cross-review PR snapshot protocol", () => {
     expect(started.phase).toBe("reviewing");
     expect(started).not.toHaveProperty("warning");
     expect(started.gatherer).toMatchObject({ kind: "adapter" });
+  });
+
+  it("chooses only verified snapshot roots and keeps the run in the parent project", async () => {
+    const parent = await realpath(await mkdtemp(join(tmpdir(), "pr-parent-")));
+    const first = join(parent, "first");
+    const second = join(parent, "second checkout");
+    const git = (cwd: string, ...args: string[]) =>
+      promisify(execFile)("git", ["-C", cwd, ...args]);
+    try {
+      await git(parent, "init", "-q");
+      await git(
+        parent,
+        "remote",
+        "add",
+        "origin",
+        "git@gitcode.com:other/project.git",
+      );
+      const { client } = mockClient();
+      const store = new MemoryRunStore();
+      const { tools, runPrAdapter } = prProtocol(
+        client,
+        store,
+        classifyPrTargetInRepository,
+      );
+      const ctx = { ...context(), directory: parent };
+      const args = {
+        target: "https://github.com/org/repo/pull/42",
+        reviewModels: ["a/one"],
+        agents: 1,
+      };
+      const preview = async () =>
+        output(await tools.cross_review_config.execute(args, ctx));
+      vi.stubEnv(
+        "OPEN_CODEASIER_PR_CHECKOUTS",
+        JSON.stringify({ "github.com/org/repo": [first, first, second] }),
+      );
+      await expect(preview()).rejects.toThrow("No verified checkout");
+      for (const root of [first, second]) {
+        await git(parent, "init", "-q", root);
+        await git(
+          root,
+          "remote",
+          "add",
+          "upstream",
+          "git@github.com:org/repo.git",
+        );
+        if (root === first) expect((await preview()).checkout).toBe(first);
+      }
+      const selection = await preview();
+      expect(selection.candidates).toEqual([first, second]);
+      expect(selection.confirmation).toBeUndefined();
+      await expect(tools.cross_review_start.execute(args, ctx)).rejects.toThrow(
+        "Select a checkout",
+      );
+      await expect(
+        tools.cross_review_start.execute({ ...args, checkout: parent }, ctx),
+      ).rejects.toThrow("No verified checkout");
+      const selected = { ...args, checkout: second };
+      expect(
+        output(await tools.cross_review_config.execute(selected, ctx))
+          .repository,
+      ).toContain(second);
+      await git(second, "remote", "remove", "upstream");
+      await expect(
+        tools.cross_review_start.execute(selected, ctx),
+      ).rejects.toThrow("No verified checkout");
+      expect(runPrAdapter).not.toHaveBeenCalled();
+      await tools.cross_review_start.execute({ ...args, checkout: first }, ctx);
+      expect(runPrAdapter).toHaveBeenCalledWith(
+        expect.objectContaining({ repo: first }),
+      );
+      expect(store.runs.get(RUN_ID)?.directory).toBe(parent);
+      expect(client.session.create).toHaveBeenCalledWith(
+        expect.objectContaining({ query: { directory: WORKTREE } }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an unrelated checkout before confirmation and rechecks remotes at start", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "protocol-pr-repository-"));
+    const git = (...args: string[]) =>
+      promisify(execFile)("git", ["-C", repo, ...args]);
+    try {
+      await git("init", "-q");
+      await git(
+        "remote",
+        "add",
+        "origin",
+        "https://user:secret@github.com/other/project.git",
+      );
+      await git(
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "git@gitcode.com:Ascend/msinsight.git",
+      );
+      const { client } = mockClient();
+      const prepareConfirmation = vi.fn();
+      const runPrAdapter = vi.fn();
+      const tools = createCrossReviewProtocolTools(client, {
+        store: new MemoryRunStore(),
+        loadConfig: loadedConfig,
+        prepareConfirmation,
+        runPrAdapter,
+      });
+      const args = {
+        target: "https://gitcode.com/Ascend/msinsight/pull/1563",
+        reviewModels: ["a/one"],
+        agents: 1,
+      };
+      const ctx = { ...context(), directory: repo };
+      const preview = () => tools.cross_review_config.execute(args, ctx);
+      await expect(preview()).rejects.toThrow(
+        /repository mismatch.*github.com\/other\/project.*fresh \/cross-review/,
+      );
+      expect(prepareConfirmation).not.toHaveBeenCalled();
+      await git(
+        "remote",
+        "add",
+        "upstream",
+        "git@gitcode.com:Ascend/msinsight.git",
+      );
+      expect(output(await preview()).repository).toBe(
+        "Fetch repositories: github.com/other/project, gitcode.com/ascend/msinsight; PR repository: gitcode.com/ascend/msinsight (match)",
+      );
+      await git("remote", "remove", "upstream");
+      await expect(tools.cross_review_start.execute(args, ctx)).rejects.toThrow(
+        "repository mismatch",
+      );
+      expect(runPrAdapter).not.toHaveBeenCalled();
+      expect(client.session.create).not.toHaveBeenCalled();
+      for (const url of [
+        "git@gitcode.com:me/msinsight.git",
+        "https://github.com/me/msinsight.git",
+        "ssh://mirror.internal/team/project.git",
+      ]) {
+        await git("remote", "set-url", "origin", url);
+        expect(output(await preview()).repository).toContain("unverified");
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
   });
 
   it("classifies PR#<n> against repository remotes and runs the snapshot adapter", async () => {

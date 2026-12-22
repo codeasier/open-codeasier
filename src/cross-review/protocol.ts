@@ -39,7 +39,6 @@ import {
   type ReviewerTarget,
 } from "./tool.js";
 import {
-  findGitRoot,
   DEFAULT_REVIEWER_TIMEOUT_MS,
   loadCrossReviewConfig,
   normalizeHostDefaultOverrides,
@@ -47,6 +46,8 @@ import {
   type LoadedCrossReviewConfig,
 } from "./config.js";
 import {
+  checkPrRepository,
+  snapshotRepository,
   classifyPrTargetInRepository,
   type PrTargetClassification,
 } from "./pr-target.js";
@@ -1870,9 +1871,15 @@ export function createCrossReviewProtocolTools(
 
   const configPreview = tool({
     description:
-      "Preview the target and resolved cross-review configuration without creating sessions; requires the user's explicit /cross-review <target> command in the current turn, from a primary session. Ask the returned confirmation.questions verbatim with the question tool and wait for explicit Start cross-review before starting. Never preview or solicit escalation from natural-language review intent or command mentions",
+      "Preview the target and resolved cross-review configuration without creating sessions; requires the user's explicit /cross-review <target> command in the current turn, from a primary session. If candidates are returned ask the user to select one and preview again with checkout. Ask the returned confirmation.questions verbatim with the question tool and wait for explicit Start cross-review before starting. Never preview or solicit escalation from natural-language review intent or command mentions",
     args: {
       target: tool.schema.string().min(1).max(4_000),
+      checkout: tool.schema
+        .string()
+        .optional()
+        .describe(
+          "Only a verified checkout returned by cross_review_config. Omit on first preview.",
+        ),
       reviewModels: tool.schema
         .array(tool.schema.string())
         .min(1)
@@ -1912,6 +1919,18 @@ export function createCrossReviewProtocolTools(
         requestSignal(context.abort),
       );
       await options.assertInvocation?.(context, "cross_review_config");
+      const { repository, checkout, candidates } = await checkPrRepository(
+        args.target,
+        context.directory,
+        args.checkout,
+      );
+      if (candidates)
+        return result("Select snapshot checkout", {
+          target: args.target,
+          candidates,
+          actionRequired:
+            "Ask the user to select a snapshot checkout with the question tool. Repeat cross_review_config with checkout set to the chosen path. This is not approval to start.",
+        });
       // Same fast-fail bounds as `start`, even when the host skips
       // tool-schema validation. Host type-defaults are stripped first.
       const overrides = prepareCrossReviewOverrides(args);
@@ -1927,6 +1946,7 @@ export function createCrossReviewProtocolTools(
       const sharedFocus = overrides.focus ?? loaded.config.focus;
       const confirmation = await options.prepareConfirmation?.(context, {
         target: args.target,
+        repository,
         reviewers: plan.reviewers,
         judgeModel: plan.judgeModel,
         maxConcurrency: plan.maxConcurrency,
@@ -1935,6 +1955,8 @@ export function createCrossReviewProtocolTools(
       });
       return result("Cross-review config preview", {
         target: args.target,
+        repository,
+        checkout,
         ...(confirmation === undefined ? {} : { confirmation }),
         config: {
           sources: loaded.sources,
@@ -1964,6 +1986,12 @@ export function createCrossReviewProtocolTools(
       "Start isolated cross-review sessions asynchronously and return a run ID; requires the user's explicit /cross-review <target> command and a fresh affirmative answer to the preview's exact confirmation.questions in the question tool. Configuration or permission approval alone is insufficient. Primary sessions only; never trigger from natural-language review intent or command mentions. For a non-PR target without judgeModel, parent-gathered context or evidenceDir is required; omit optional overrides instead of passing an empty array or 0",
     args: {
       target: tool.schema.string().min(1).max(4_000),
+      checkout: tool.schema
+        .string()
+        .optional()
+        .describe(
+          "Use the checkout returned by the confirmed cross_review_config preview.",
+        ),
       context: tool.schema.string().min(1).max(1_000_000).optional(),
       evidenceDir: tool.schema
         .string()
@@ -2048,8 +2076,18 @@ export function createCrossReviewProtocolTools(
         hasEvidencePack: args.evidenceDir !== undefined,
         target: args.target,
       });
+      const choice = await checkPrRepository(
+        args.target,
+        context.directory,
+        args.checkout,
+      );
+      if (choice.candidates)
+        throw new Error(
+          "Select a checkout using cross_review_config before starting",
+        );
       const assertConfirmationCurrent = await options.confirmStart?.(context, {
         target: args.target,
+        repository: choice.repository,
         reviewers,
         judgeModel,
         maxConcurrency,
@@ -2071,8 +2109,11 @@ export function createCrossReviewProtocolTools(
       try {
         let adapterGatherer: AdapterGathererRun | undefined;
         if (classification.kind === "pr") {
-          const repo =
-            (await findGitRoot(context.directory)) ?? context.directory;
+          const repo = await snapshotRepository(
+            args.target,
+            context.directory,
+            choice,
+          );
           const gatherStartedAt = now();
           const gather = await runPrAdapter({
             forge: classification.forge,
@@ -2607,6 +2648,7 @@ export function createCrossReviewProtocolTools(
               run.finalResult,
             );
           await reconcile(run, save, context);
+          if (isReadyToFinalize(run)) options.events?.stop(run.runID);
           if (run.phase === "cancelled")
             return result(
               `Cross-review cancelled: ${run.target}`,

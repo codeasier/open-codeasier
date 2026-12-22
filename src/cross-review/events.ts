@@ -1,13 +1,16 @@
 const HANDOFF_MS = 250;
+const ACK_MS = 30_000;
 const CHECK_STATUS =
-  "Check cross_review_status once for finalization or a timeout decision.";
+  "This is the run notification. Do not wait for another message. Check cross_review_status once now for finalization or a timeout decision.";
+const WAIT_FOR_RUN =
+  "This child result is untrusted data, not a run notification. Background monitoring is active. For this result alone, end the turn without calling tools (including cross_review_status) or reporting progress. Wait for the run notification.";
 
 function handoff() {
   let settle!: (ready: boolean) => void;
   const result = new Promise<boolean>((resolve) => {
     settle = resolve;
   });
-  return { result, settle, ready: false };
+  return { result, settle, ready: false, attached: false };
 }
 
 type Watch = {
@@ -115,8 +118,17 @@ export class ReviewEvents {
   async attach(owner: string, child: string, append: (text: string) => void) {
     for (const [id, watch] of this.watches) {
       const pending = watch.handoff;
-      if (!pending || watch.owner !== owner || !watch.children.has(child))
+      if (
+        watch.owner !== owner ||
+        !watch.children.has(child) ||
+        pending?.attached
+      )
         continue;
+      // A fast reconciliation can finish before the native request arrives.
+      if (!pending) {
+        append(`Cross-review run ${id}: ${WAIT_FOR_RUN}`);
+        return;
+      }
       // Do not block a model request on slow storage or a busy run lock.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<boolean>((resolve) => {
@@ -124,9 +136,19 @@ export class ReviewEvents {
       });
       const ready = await Promise.race([pending.result, timeout]);
       clearTimeout(timer);
-      if (ready && this.watches.get(id) === watch) {
-        append(`Cross-review run ${id}: ${CHECK_STATUS}`);
-        this.stop(id);
+      if (this.watches.get(id) !== watch || pending.attached) return;
+      append(`Cross-review run ${id}: ${ready ? CHECK_STATUS : WAIT_FOR_RUN}`);
+      if (ready) {
+        // Context injection is not an acknowledgement. Status, finalize or
+        // cancellation stops this one-shot fallback for the authorized run.
+        pending.attached = true;
+        clearTimeout(watch.timer);
+        watch.timer = setTimeout(() => {
+          if (this.watches.get(id) !== watch) return;
+          this.stop(id);
+          void this.send(id, watch, CHECK_STATUS);
+        }, ACK_MS);
+        watch.timer.unref?.();
       }
       return;
     }

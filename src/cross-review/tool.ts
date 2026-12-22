@@ -6,7 +6,6 @@ import { crossReviewAuthorization } from "./authorization.js";
 import type { CrossReviewInvocationCheck } from "./invocation.js";
 import type { CrossReviewConfirmStart } from "./confirmation.js";
 import {
-  findGitRoot,
   loadCrossReviewConfig,
   DEFAULT_REVIEWER_TIMEOUT_MS,
   MODEL_ID,
@@ -16,6 +15,8 @@ import {
   type LoadedCrossReviewConfig,
 } from "./config.js";
 import {
+  checkPrRepository,
+  snapshotRepository,
   classifyPrTargetInRepository,
   type PrTargetClassification,
 } from "./pr-target.js";
@@ -167,7 +168,7 @@ export const MISSING_PARENT_CONTEXT_ERROR =
   "Missing shared evidence for non-PR target without judgeModel: pass parent-gathered `context` or `evidenceDir`, or set `judgeModel`";
 
 export const ACCEPTED_PR_TARGET_FORMS =
-  "a `/pull/<n>` URL, `#<n>`, `<n>`, `PR#<n>`, or `PR <n>`";
+  "a `/pull/<n>` URL, a GitCode `/merge_requests/<n>` URL, `#<n>`, `<n>`, `PR#<n>`, or `PR <n>`";
 
 export function missingSharedEvidenceMessage(target?: string): string {
   const received =
@@ -637,6 +638,7 @@ export function createCrossReviewTool(
       "Legacy blocking cross-review entry point; requires the user's explicit /cross-review <target> command and fresh affirmative question-tool confirmation of the preview's exact target and configuration. Permission approval alone is insufficient. Primary sessions only; never trigger from natural-language review intent or command mentions; prefer cross_review_start/status/finalize",
     args: {
       target: tool.schema.string().min(1).max(4_000),
+      checkout: tool.schema.string().optional(),
       context: tool.schema.string().min(1).max(1_000_000).optional(),
       reviewModels: tool.schema
         .array(tool.schema.string())
@@ -800,9 +802,19 @@ export function createCrossReviewTool(
           isPrSnapshot: classification.kind === "pr",
           target: args.target,
         });
+        const choice = await checkPrRepository(
+          args.target,
+          context.directory,
+          args.checkout,
+        );
+        if (choice.candidates)
+          throw new Error(
+            "Select a checkout using cross_review_config before starting",
+          );
         const assertConfirmationCurrent =
           await prSnapshotOptions.confirmStart?.(context, {
             target: args.target,
+            repository: choice.repository,
             reviewers,
             judgeModel,
             maxConcurrency,
@@ -874,8 +886,11 @@ export function createCrossReviewTool(
             .catch(() => undefined);
         };
         if (classification.kind === "pr") {
-          const repo =
-            (await findGitRoot(context.directory)) ?? context.directory;
+          const repo = await snapshotRepository(
+            args.target,
+            context.directory,
+            choice,
+          );
           gatherRunID = randomUUID();
           const gather = await runPrAdapter({
             forge: classification.forge,

@@ -166,7 +166,7 @@ export function createCrossReviewInvocationGuard(
   ) => {
     const denied = () =>
       new Error(
-        `${toolName} requires an explicit user /cross-review <target> command in the current turn; ordinary review requests, command mentions, setup, and permission approval do not authorize cross-review`,
+        `${toolName} requires an explicit user /cross-review <target> command in the current turn; ordinary review requests, command mentions, setup, and permission approval do not authorize cross-review. After switching directories, stop and ask the user to issue the command again in the new checkout.`,
       );
     const grant = grants.get(context.sessionID);
     if (grant === undefined) throw denied();
