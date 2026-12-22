@@ -29,6 +29,9 @@ export type ReviewerRunStatus =
   | "cancelled";
 
 export type ReviewerRun = {
+  interrupted?: boolean;
+  verifyIdle?: boolean;
+  previousAttempts?: Array<{ sessionID: string; messageID: string }>;
   reviewer: number;
   model: string;
   focus?: string;
@@ -119,6 +122,7 @@ export type CrossReviewRunPhase =
   | "cancelled";
 
 export type CrossReviewRun = {
+  recovery?: { scope: string; instance: string; pid?: number };
   schemaVersion: typeof RUN_SCHEMA_VERSION;
   runID: string;
   directory: string;
@@ -143,6 +147,7 @@ export type CrossReviewRun = {
   gatherer?: GathererRun;
   /** Run-private evidence, retained for parent consolidation until release or TTL. */
   snapshot?: {
+    evidenceDigest?: string;
     /** Detached worktree; reviewer/judge `query.directory`. */
     worktree: string;
     /** `.cross-review` contract directory inside the worktree. */
@@ -463,6 +468,23 @@ export class FileCrossReviewRunStore implements CrossReviewRunStore {
   }
 
   async listByOwner(ownerSessionID: string): Promise<ListByOwnerResult> {
+    return this.listMatching((run) => run.ownerSessionID === ownerSessionID);
+  }
+
+  async listRecoverable(directory: string, scope: string, instance: string) {
+    return this.listMatching(
+      (run) =>
+        run.directory === directory &&
+        run.recovery?.scope === scope &&
+        run.recovery.instance !== instance &&
+        run.updatedAt >= this.now() - EXPIRED_RUN_RETENTION_MS &&
+        ["gathering", "reviewing", "judging"].includes(run.phase),
+    );
+  }
+
+  private async listMatching(
+    matches: (run: CrossReviewRun) => boolean,
+  ): Promise<ListByOwnerResult> {
     const runs: CrossReviewRun[] = [];
     const errors: RunStoreError[] = [];
     const seen = new Set<string>();
@@ -486,7 +508,8 @@ export class FileCrossReviewRunStore implements CrossReviewRunStore {
             join(root, entry),
             await readFile(join(root, entry), "utf8"),
           );
-          if (run.ownerSessionID === ownerSessionID) runs.push(run);
+          if (run.runID !== runID) throw new Error("Mismatched run ID");
+          if (matches(run)) runs.push(run);
         } catch {
           errors.push(corruptManifestError(runID));
         }

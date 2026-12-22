@@ -26,6 +26,7 @@ export function createOpenCodeasierTools(
   options: {
     store: CrossReviewRunStore;
     events?: ReviewEvents;
+    recovery?: import("./opencode-v2/recovery.js").Recovery;
     assertInvocation: CrossReviewInvocationCheck;
     prepareConfirmation: CrossReviewPrepareConfirmation;
     confirmStart: CrossReviewConfirmStart;

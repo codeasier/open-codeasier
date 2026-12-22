@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createRecovery } from "./recovery.js";
 import { ReviewEvents } from "../cross-review/events.js";
 import { tool } from "@opencode-ai/plugin";
 import type { Event, Part, UserMessage } from "@opencode-ai/sdk";
@@ -139,7 +140,9 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
     );
   // The adapter implements the methods the tools call. Their declared return
   // values still name the full V1 SDK Session, which this client does not build.
+  const recovery = createRecovery(ctx, activity);
   const tools = createOpenCodeasierTools(client as unknown as RuntimeClient, {
+    recovery,
     ...(reviews && { events: reviews }),
     store,
     assertInvocation: guard.assertInvocation,
@@ -287,6 +290,15 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
 
   const controller = new AbortController();
   const events = listen(ctx, controller.signal, async (event) => {
+    // Do not turn a service shutdown into a durable reviewer failure or
+    // dispatch the next queued reviewer while the host is tearing down.
+    if (
+      event.type === "session.execution.interrupted" &&
+      event.data?.reason === "shutdown"
+    ) {
+      reviews?.close();
+      return;
+    }
     applySessionActivity(activity, event);
     const child = event.data?.sessionID;
     if (
@@ -329,6 +341,10 @@ export async function setup(ctx: V2Host): Promise<() => Promise<void>> {
       reviews?.close(!controller.signal.aborted);
     });
 
+  if (reviews)
+    void recovery
+      .discover(store, controller.signal)
+      .catch(() => console.warn("Cross-review recovery scan unavailable"));
   return async () => {
     reviews?.close();
     controller.abort();

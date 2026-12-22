@@ -44,6 +44,7 @@ export type V2MessagePart =
     };
 
 export type V2SessionMessage = {
+  outcome?: string;
   type?: string;
   status?: string;
   id?: string;

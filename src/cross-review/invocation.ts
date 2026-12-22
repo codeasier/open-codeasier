@@ -47,6 +47,7 @@ type Confirmation = {
 };
 
 type InvocationGrant = {
+  nativeArgs?: string;
   userMessageID: string;
   nativeReceipt?: Promise<boolean>;
   confirmation?: Confirmation;
@@ -155,7 +156,9 @@ export function createCrossReviewInvocationGuard(
     if (authorized) {
       grants.set(input.sessionID, {
         userMessageID: output.message.id,
-        ...(native === undefined ? {} : { nativeReceipt: native.receipt }),
+        ...(native === undefined
+          ? {}
+          : { nativeReceipt: native.receipt, nativeArgs: native.args.trim() }),
       });
     }
   };
@@ -209,6 +212,15 @@ export function createCrossReviewInvocationGuard(
   ) => {
     const grant = grants.get(context.sessionID);
     await assertInvocation(context, "cross_review_config");
+    if (
+      grant?.nativeArgs !== undefined &&
+      (/^recover(?:\s|$)/.test(grant.nativeArgs) ||
+        /^recover(?:\s|$)/.test(plan.target)) &&
+      grant.nativeArgs !== plan.target
+    )
+      throw new Error(
+        "Recovery must match the exact /cross-review recover <runID> command",
+      );
     if (grant === undefined || grants.get(context.sessionID) !== grant) {
       throw new Error("Cross-review command invocation is no longer current");
     }

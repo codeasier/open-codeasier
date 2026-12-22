@@ -15,6 +15,9 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
 import { ReviewEvents } from "../src/cross-review/events.js";
+import { createRecovery } from "../src/opencode-v2/recovery.js";
+import { childReviewPermissions } from "../src/opencode-v2/policy.js";
+import { startConfirmation } from "../src/cross-review/confirmation.js";
 import { pendingPermission } from "./helpers/permission.js";
 import { classifyPrTargetInRepository } from "../src/cross-review/pr-target.js";
 import {
@@ -262,6 +265,231 @@ function protocol(
 function output(result: unknown) {
   return JSON.parse((result as { output: string }).output);
 }
+
+describe("persistent V2 recovery", () => {
+  it.each([
+    "retry",
+    "keep",
+    "changed evidence",
+    "changed permissions",
+    "wrong profile",
+    "wrong prompt",
+  ])(
+    "reopens a real manifest and protects the pinned worktree: %s",
+    async (scenario) => {
+      const root = await realpath(await mkdtemp(join(tmpdir(), "recover-")));
+      const repo = join(root, "repo");
+      const stateRoot = join(root, "state");
+      const git = (...args: string[]) =>
+        promisify(execFile)("git", ["-C", repo, ...args]);
+      const { client, messages } = mockClient();
+      const notify = vi.fn().mockResolvedValue(undefined);
+      const events = new ReviewEvents(notify);
+      try {
+        await mkdir(repo);
+        await git("init");
+        await git(
+          "-c",
+          "user.name=test",
+          "-c",
+          "user.email=test@example.org",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "base",
+        );
+        const ctx = { ...context(), directory: repo, worktree: repo };
+        const store = new FileCrossReviewRunStore(stateRoot);
+        const host: any = {
+          location: { directory: repo },
+          session: { get: vi.fn(), wait: vi.fn(), context: vi.fn() },
+        };
+        const options = {
+          store,
+          stateRoot,
+          loadConfig: loadedConfig,
+          createRunID: () => RUN_ID,
+          defaultWaitMs: 0,
+          classifyTarget: async () => ({ kind: "legacy" as const }),
+        };
+        const original = createProtocolTools(client, {
+          ...options,
+          recovery: createRecovery(host, new Map()),
+        });
+        await original.cross_review_start.execute(
+          {
+            target: "HEAD",
+            context: "verified evidence",
+            agents: 3,
+            reviewModels: ["a/one", "a/two", "a/one"],
+          },
+          ctx,
+        );
+        const run = async () => {
+          const value = await store.read(RUN_ID);
+          if ("error" in value) throw new Error("missing run");
+          return value.run;
+        };
+        const before = await run();
+        const worktree = before.snapshot?.worktree;
+        const get = ({ sessionID }: any) =>
+          !sessionID.startsWith("child-")
+            ? { id: sessionID, location: { directory: repo } }
+            : {
+                id: sessionID,
+                parentID: "parent",
+                permissions: childReviewPermissions([]),
+                location: { directory: worktree },
+              };
+        host.session.get.mockImplementation(get);
+        client.session.get.mockImplementation(async ({ path: { id } }) => ({
+          data: {
+            ...get({ sessionID: id }),
+            directory: id === "parent" ? repo : worktree,
+          },
+        }));
+        const pending = new Map<string, any>([["child-3", { type: "busy" }]]);
+        const recovery = createRecovery(host, pending);
+        const restarted = new FileCrossReviewRunStore(stateRoot);
+        if (scenario === "wrong profile") recovery.identity.scope = "different";
+        const confirmStart = vi.fn().mockResolvedValue(() => {});
+        const tools = createProtocolTools(client, {
+          ...options,
+          store: restarted,
+          recovery,
+          events,
+          prepareConfirmation: async (_, plan) =>
+            startConfirmation(plan, "fresh"),
+          confirmStart,
+          assertInvocation: async () => {},
+        });
+        const status = async () =>
+          output(
+            await tools.cross_review_status.execute(
+              { runID: RUN_ID, detail: true, includeOutputs: true },
+              ctx,
+            ),
+          );
+        messages.set("child-1", completed("retained result"));
+        host.session.context.mockImplementation(async ({ sessionID }: any) => [
+          {
+            type: "user",
+            id: before.reviewers.find((r) => r.sessionID === sessionID)
+              ?.messageID,
+          },
+          {
+            type: "idle",
+            outcome: sessionID === "child-2" ? "interrupted" : "succeeded",
+          },
+        ]);
+        await recovery.discover(restarted, new AbortController().signal);
+        if (scenario === "wrong profile") {
+          expect(host.session.get).not.toHaveBeenCalled();
+          await expect(status()).rejects.toThrow(
+            /original OpenCode service profile/,
+          );
+          return;
+        }
+        await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+        const progress = await status();
+        expect(progress.recoveryRequired.reviewers).toEqual([2]);
+        expect(progress.readyToFinalize).toBe(false);
+        expect(progress.reviewers[0].output).toBe("retained result");
+        expect(client.session.promptAsync).toHaveBeenCalledTimes(3);
+        await expect(
+          tools.cross_review_finalize.execute({ runID: RUN_ID }, ctx),
+        ).rejects.toThrow(/recovery decision/);
+        const args = { target: `recover ${RUN_ID}` };
+        if (scenario === "keep") {
+          pending.clear();
+          messages.set("child-3", completed("second result"));
+          const kept = output(
+            await tools.cross_review_status.execute(
+              { runID: RUN_ID, recoveryAction: "keep" },
+              ctx,
+            ),
+          );
+          expect(kept.recoveryRequired).toBeUndefined();
+          expect(kept.readyToFinalize).toBe(true);
+          expect(kept.counts).toEqual({ succeeded: 2, cancelled: 1 });
+          expect(client.session.create).toHaveBeenCalledTimes(3);
+          return;
+        }
+        await expect(
+          tools.cross_review_config.execute(args, {
+            ...ctx,
+            sessionID: "other",
+          }),
+        ).rejects.toThrow(/not owned/);
+        const preview = output(
+          await tools.cross_review_config.execute(args, ctx),
+        );
+        expect(preview.confirmation.questions[0].question).toContain(
+          "Reviewers (1): a/two",
+        );
+        if (scenario.startsWith("changed") || scenario === "wrong prompt") {
+          confirmStart.mockImplementationOnce(async () => {
+            if (scenario === "changed evidence")
+              await writeFile(
+                join(String(worktree), ".cross-review", "summary.md"),
+                "different",
+              );
+            if (scenario === "changed permissions")
+              host.session.get.mockResolvedValue({
+                ...get({ sessionID: "child-2" }),
+                permissions: [],
+              });
+            if (scenario === "wrong prompt")
+              host.session.context.mockResolvedValue([
+                { type: "user", id: "unrelated" },
+                { type: "idle", outcome: "interrupted" },
+              ]);
+            return () => {};
+          });
+          await expect(
+            tools.cross_review_start.execute(args, ctx),
+          ).rejects.toThrow(
+            /evidence changed|reviewer binding|reviewer prompt/,
+          );
+          expect(client.session.create).toHaveBeenCalledTimes(3);
+          expect((await run()).reviewers[1]?.interrupted).toBe(true);
+          return;
+        }
+        confirmStart.mockRejectedValueOnce(new Error("declined"));
+        await expect(
+          tools.cross_review_start.execute(args, ctx),
+        ).rejects.toThrow("declined");
+        expect(client.session.create).toHaveBeenCalledTimes(3);
+        await tools.cross_review_start.execute(args, ctx);
+        await expect(
+          tools.cross_review_start.execute(args, ctx),
+        ).rejects.toThrow(/No interrupted/);
+        expect(client.session.create).toHaveBeenCalledTimes(4);
+        const after = await run();
+        expect(after.snapshot).toEqual(before.snapshot);
+        expect(after.reviewers[1]?.previousAttempts?.[0]?.sessionID).toBe(
+          "child-2",
+        );
+        expect(after.reviewers.map((r) => r.sessionID)).toEqual([
+          "child-1",
+          "child-4",
+          "child-3",
+        ]);
+        expect(
+          client.session.promptAsync.mock.calls[3]?.[0].query.directory,
+        ).toBe(worktree);
+        pending.clear();
+        messages.set("child-3", completed("still running finished"));
+        messages.set("child-4", completed("recovered"));
+        expect((await status()).counts).toEqual({ succeeded: 3 });
+        expect((await run()).reviewers[0]?.output).toBe("retained result");
+      } finally {
+        events.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
 
 describe("event-driven cross-review", () => {
   function setup() {
@@ -4160,16 +4388,16 @@ describe("cross-review PR snapshot protocol", () => {
   const WORKTREE = "/state/run/worktree";
   const SNAPSHOT_DIR = `${WORKTREE}/.cross-review`;
 
-  function okAdapter() {
+  function okAdapter(url = "https://github.com/org/repo/pull/69") {
     return vi.fn().mockResolvedValue({
       ok: true,
       worktree: WORKTREE,
       snapshotDir: SNAPSHOT_DIR,
       meta: {
         schemaVersion: 1,
-        forge: "github",
-        target: "https://github.com/org/repo/pull/69",
-        url: "https://github.com/org/repo/pull/69",
+        forge: url.startsWith("https://gitcode.com/") ? "gitcode" : "github",
+        target: url,
+        url,
         baseSha: "a".repeat(40),
         headSha: "b".repeat(40),
         mergeBaseSha: "c".repeat(40),
@@ -4681,43 +4909,68 @@ describe("cross-review PR snapshot protocol", () => {
     }
   });
 
-  it("routes gitcode PRs to the adapter with gitcodeCli (S3)", async () => {
-    const { client } = mockClient();
-    const gitcodeConfig = () =>
-      Promise.resolve({
-        config: { gitcodeCli: "/opt/bin/gitcode" },
-        sources: { project: "loaded", global: "absent" },
-        projectPath: "/repo/.opencode/cross-review.json",
-        globalPath: "/home/.config/opencode/cross-review.json",
-      } as LoadedCrossReviewConfig);
-    const classify = vi
-      .fn()
-      .mockResolvedValue({ kind: "pr", forge: "gitcode" });
-    const { tools, runPrAdapter } = prProtocol(
-      client,
-      new MemoryRunStore(),
-      classify,
-      okAdapter(),
-      vi.fn(),
-      gitcodeConfig,
-    );
+  it.each([undefined, "b/judge"])(
+    "keeps the GitCode feedback destination through finalize (judge=%s)",
+    async (judgeModel) => {
+      const { client, messages } = mockClient();
+      const url = "https://gitcode.com/org/repo/pull/5";
+      const gitcodeConfig = () =>
+        Promise.resolve({
+          config: { gitcodeCli: "/opt/bin/gitcode" },
+          sources: { project: "loaded", global: "absent" },
+          projectPath: "/repo/.opencode/cross-review.json",
+          globalPath: "/home/.config/opencode/cross-review.json",
+        } as LoadedCrossReviewConfig);
+      const classify = vi
+        .fn()
+        .mockResolvedValue({ kind: "pr", forge: "gitcode" });
+      const { tools, runPrAdapter } = prProtocol(
+        client,
+        new MemoryRunStore(),
+        classify,
+        okAdapter(url),
+        vi.fn(),
+        gitcodeConfig,
+      );
 
-    await tools.cross_review_start.execute(
-      {
-        target: "https://gitcode.com/org/repo/pull/5",
-        reviewModels: ["a/one"],
-        agents: 1,
-      },
-      context(),
-    );
+      await tools.cross_review_start.execute(
+        {
+          target: url,
+          ...(judgeModel && { judgeModel }),
+          reviewModels: ["a/one"],
+          agents: 1,
+        },
+        context(),
+      );
 
-    expect(runPrAdapter).toHaveBeenCalledWith(
-      expect.objectContaining({
+      expect(runPrAdapter).toHaveBeenCalledWith(
+        expect.objectContaining({
+          forge: "gitcode",
+          gitcodeCli: "/opt/bin/gitcode",
+        }),
+      );
+      messages.set("child-1", completed("finding"));
+      const finalize = async () =>
+        output(
+          await tools.cross_review_finalize.execute(
+            { runID: RUN_ID },
+            context(),
+          ),
+        );
+      if (judgeModel) {
+        await finalize();
+        messages.set("child-2", completed("verified"));
+      }
+      const result = await finalize();
+      expect(result.feedback).toEqual({
         forge: "gitcode",
-        gitcodeCli: "/opt/bin/gitcode",
-      }),
-    );
-  });
+        url,
+        headSha: "b".repeat(40),
+        instruction: expect.stringContaining("gitcodeCli"),
+      });
+      expect((await finalize()).feedback).toEqual(result.feedback);
+    },
+  );
 
   it("persists a failed run, retains the snapshot, and creates no sessions on adapter failure (S5)", async () => {
     const { client } = mockClient();
